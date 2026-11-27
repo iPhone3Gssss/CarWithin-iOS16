@@ -94,6 +94,28 @@ final class AirPlayCredentials {
         let status = SecItemAdd(item as CFDictionary, nil)
         guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
     }
+    /// 删掉持久化的接收端身份（pi / pk），下一次 init 会生成一套全新的。
+    ///
+    /// 为什么需要这个：iOS 的 airplayd 记住「上一次会话」用的不是 iAP2 的 deviceid，而是
+    /// AirPlay 接收端身份（TXT 里的 pi / pk，也是 pair-verify 的 identifier）。实测换 deviceid
+    /// 毫无作用（21:01 那轮换了 46:D4:18:4B:90:BE，iOS 照样不拨号），所以身份这一层必须一起换。
+    ///
+    /// 必须同时清掉已配对控制端：换了 pi 之后 iPhone 会用同一个控制端标识、但一把新的配对公钥
+    /// 重新 pair-setup，而 saveController 遇到「同标识、不同公钥」会直接抛错，整轮就废了。
+    /// 清掉只会让它重新配对（本来也要配对），没有副作用。
+    @discardableResult
+    static func resetIdentity() -> Bool {
+        let identity: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "local.tds.carkit.airplay", kSecAttrAccount as String: "identity"]
+        let controllers: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "local.tds.carkit.controllers"]
+        let identityStatus = SecItemDelete(identity as CFDictionary)
+        // 控制端条目可能一条都没有，errSecItemNotFound 属正常。
+        let controllersStatus = SecItemDelete(controllers as CFDictionary)
+        let ok = (identityStatus == errSecSuccess || identityStatus == errSecItemNotFound)
+            && (controllersStatus == errSecSuccess || controllersStatus == errSecItemNotFound)
+        return ok
+    }
     init() throws {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "local.tds.carkit.airplay", kSecAttrAccount as String: "identity"]

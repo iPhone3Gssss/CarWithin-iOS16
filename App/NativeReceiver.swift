@@ -257,6 +257,9 @@ final class NativeReceiver {
             let features = CarPlayInfo.features(audio: configuration.audioEnabled)
             log(CWL("CarPlay 能力位 0x{1}（iOS 16 补丁版，第 26 位=0x4000000 已保留）", [String(format: "%llx", features)]))
             if let airPlayIdentity {
+                // pi 是 iOS 记住「上一台接收端」的身份，跨会话比对这一行就能看出身份有没有换。
+                log(CWL("AirPlay 接收端身份 pi={1}…，配件标识 {2}",
+                    [String(airPlayIdentity.identifier.prefix(8)), String(describing: configuration.deviceID)]))
                 let txt: [String: String] = ["deviceid": configuration.deviceID,
                     "features": String(format: "0x%x,0x%x", UInt32(truncatingIfNeeded: features), UInt32(truncatingIfNeeded: features >> 32)),
                     "flags": "0x4", "model": "TDSCarKit1,1", "srcvers": "509.11", "protovers": "1.1",

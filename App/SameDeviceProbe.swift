@@ -256,6 +256,17 @@ final class SameDeviceProbe {
                 do { try self.requestSession(configuration, includeWiFi: !self.firstSendIncludesWiFi) }
                 catch { self.finish(CWL("会话重试失败：{1}", [String(describing: error)])) }
             }
+            // 决定性诊断：iOS 只在「准备加入某个 Wi-Fi」时才会动网卡。等连接期间采样本机地址，
+            // 地址消失/变化 ⇒ iOS 正在重新关联 Wi-Fi（问题在入网参数）；始终不变 ⇒ iOS 连网卡都没碰，
+            // 拒绝发生在 CarPlay 会话管理层，与 SSID/信道/密码无关。
+            for delay in [3.0, 12.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self, self.active, self.generation == run, !self.controlConnected else { return }
+                    let addresses = ReceiverConfiguration.localIPv4Addresses()
+                    self.onLog?(CWL("已等 {1} 秒仍无控制连接：本机地址 {2}（无变化即说明 iOS 未改动 Wi-Fi）",
+                        [String(Int(delay)), addresses.isEmpty ? CWL("（已无地址）") : addresses.joined(separator: "、")]))
+                }
+            }
         }
         requested = true
         stage(expectsLocalControl

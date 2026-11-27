@@ -380,6 +380,7 @@ final class VideoOutputServer {
         //   /tune?delay=2000     回复 0x4301 前的等待毫秒
         //   /tune?wifi=off|on    0x4301 里是否带 Wi-Fi 组（off = 不发）
         //   /tune?randomid=1|0   每次启动是否换新配件标识
+        //   /tune?resetpi=1      清空 AirPlay 接收端身份（pi/pk）与已配对控制端，下次启动生效
         if path == "/tune" {
             let query = URLComponents(string: rawTarget)?.queryItems ?? []
             let defaults = UserDefaults.standard
@@ -390,6 +391,10 @@ final class VideoOutputServer {
                 case "randomid": defaults.set(item.value == "1" || item.value == "on", forKey: "cw.randomDeviceID")
                 case "addr": defaults.set(item.value == "loopback", forKey: "cw.loopbackAddress")
                 case "gate": defaults.set(item.value == "0" || item.value == "off", forKey: "cw.noAccessoryGate")
+                case "resetpi":
+                    // 手工把 AirPlay 接收端身份（pi/pk）连同已配对控制端一起清掉，下次「启动 CarPlay」生效。
+                    let ok = AirPlayCredentials.resetIdentity()
+                    AppLog.shared.append("调试开关：清空 AirPlay 接收端身份 \(ok ? "成功" : "失败")")
                 default: break
                 }
             }

@@ -127,6 +127,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var controlWaitRetries = 0
     /// 下一次启动是否换新配件标识（由上面的自动重来置位）。
     private var rotateDeviceIDOnNextStart = false
+    /// 下一次启动是否连 AirPlay 接收端身份（pi/pk）一起换掉。
+    /// 第 2 轮才动：换 deviceid 已经证明无效（21:01 那轮换了标识 iOS 照样不拨号），
+    /// 而 pi/pk 才是 airplayd 用来记「上一台接收端」的身份，代价是多一次 pair-setup。
+    private var rotateAirPlayIdentityOnNextStart = false
     /// 这一次 toggleReceiver 是自动重来触发的：启动流程里不能清掉重试额度。
     private var retryRestart = false
     /// 本轮临时换上的配件标识；真连上了就把它持久化，避免下次启动又退回让 iOS 卡住的旧标识。
@@ -685,6 +689,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             // 控制连接真的建立了，说明这一轮不再是「iOS 不发起连接」，把自动重来的额度还回去。
             self?.controlWaitRetries = 0
             self?.rotateDeviceIDOnNextStart = false
+            self?.rotateAirPlayIdentityOnNextStart = false
             // 换标识重试真的连上了：把这个标识存下来，否则下次启动又退回那个让 iOS 卡住的旧标识。
             if let self, let rotated = self.rotatedDeviceIDInUse {
                 ReceiverConfiguration.adoptDeviceID(rotated)
@@ -868,13 +873,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
             self.controlWaitRetries += 1
             self.rotateDeviceIDOnNextStart = true
+            // 第 2 轮把 AirPlay 接收端身份也换掉：deviceid 已经证明不管用（21:01 那轮换了
+            // 46:D4:18:4B:90:BE，iOS 依旧零拨号），airplayd 记住的是 pi/pk。
+            self.rotateAirPlayIdentityOnNextStart = self.controlWaitRetries >= 2
             self.stop()
             // 必须在 stop() 之后置位：stop() 会把所有「这一轮」的临时标记清干净。
             self.retryRestart = true
             self.statusLabel.text = CWL("iOS 未发起控制连接，正在换配件标识自动重试 {1}/2…",
                 [String(describing: self.controlWaitRetries)])
-            self.log(CWL("iOS 未发起控制连接，自动重来第 {1}/2 轮（换新配件标识 + 换 Wi-Fi 组策略，2.5 秒后重启）",
-                [String(describing: self.controlWaitRetries)]))
+            self.log(CWL("iOS 未发起控制连接，自动重来第 {1}/2 轮（换新配件标识 + 换 Wi-Fi 组策略{2}，2.5 秒后重启）",
+                [String(describing: self.controlWaitRetries),
+                 self.controlWaitRetries >= 2 ? CWL(" + 换 AirPlay 接收端身份") : ""]))
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
                 guard let self, !self.running else { return }
                 self.toggleReceiver()
@@ -1713,6 +1722,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 lastScreenRestartAt = nil
                 controlWaitRetries = 0
                 rotateDeviceIDOnNextStart = false
+                rotateAirPlayIdentityOnNextStart = false
                 // 每次手动启动都从用户设置出发：清掉上一轮 H.265 降级留下的编码覆盖。
                 CarPlayInfo.resetRuntimeOverrides()
             }
@@ -1865,6 +1875,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                         pending()
                     }
                 }
+            }
+            // 第 2 轮自动重来：连 AirPlay 接收端身份（pi/pk）一起换掉。
+            // 必须放在 receiver.start 之前——pi/pk 是 listen() 里从钥匙串读出、写进 _airplay 的
+            // TXT 记录里的；晚于它就会「换了身份但通告还是旧的」。
+            let rotatingIdentity = rotateAirPlayIdentityOnNextStart
+            rotateAirPlayIdentityOnNextStart = false
+            if rotatingIdentity {
+                let cleared = AirPlayCredentials.resetIdentity()
+                log(CWL("本轮更换 AirPlay 接收端身份（pi/pk）：{1}（_airplay 的 TXT 会带新 pi，已配对控制端一并清空，iPhone 会重新 pair-setup）",
+                    [cleared ? CWL("已重置") : CWL("重置失败，沿用旧身份")]))
             }
             prepareExternalOutput(configuration: config)
             receiver.start(configuration: config, identity: identity, preferredViewer: primaryViewer)
