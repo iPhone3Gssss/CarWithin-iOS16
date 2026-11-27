@@ -14,6 +14,29 @@ final class NativeReceiver {
     private var localSkipping = false
     private let maximumLocalInFlight = 12
     private var localVideoEnabled = true
+    /// 「假装不认识这个控制端」的一次性开关（只由 RTSP 队列读写）。
+    /// 命中一次 kTLVError_Unknown 后就落下，让紧接着的重新配对 + 再 verify 能通过。
+    private var forgetArmed = true
+    func rearmForget() { queue.async { [weak self] in self?.forgetArmed = true } }
+
+    // MARK: 控制面静默看门狗
+    //
+    // iPhone 静默断流时 TCP 不会立刻报错（要等系统 keepalive，可能几分钟），画面就冻在最后一帧，
+    // 用户只能靠刷新浏览器「碰」回来；而 RTSP 队列一旦被堵住，连日志也会一起停，看起来像什么都没发生。
+    // 看门狗跑在自己的队列上，并且每 3 秒往 RTSP 队列丢一个探针，因此下面两种情况都能被写进日志：
+    //   · 探针还在跑、控制面没数据 → iPhone 不发（真静默断流）
+    //   · 探针也跑不动           → 我们自己的 RTSP 队列被卡死
+    private let watchdogQueue = DispatchQueue(label: "TDSCarKit.control-watchdog")
+    private var watchdog: DispatchSourceTimer?
+    private let watchdogLock = NSLock()
+    private var lastControlMicros: UInt64 = 0
+    private var queueAliveMicros: UInt64 = 0
+    private var watchdogActive = false
+    /// 当前活动的控制连接数（由 RTSP 队列增减、由看门狗线程读取）。
+    private var controlCount = 0
+    private var silenceWarned = false
+    private var silenceRestartAsked = false
+    private var queueBlockedWarnedAt: UInt64 = 0
 
     func setLocalVideoEnabled(_ enabled: Bool) {
         queue.async { [weak self] in
@@ -80,6 +103,17 @@ final class NativeReceiver {
     var onLog: ((String) -> Void)?
     var onListening: ((UInt16) -> Void)?
     var onControlConnected: (() -> Void)?
+    /// Main thread: 控制连接在验证通过后长时间收不到 SETUP，需要重新走一次 0x4301。
+    var onControlStalled: (() -> Void)?
+    /// Main thread: iPhone 用 TEARDOWN 拆掉了整个媒体会话（不是某一路流）。
+    var onSessionTornDown: (() -> Void)?
+    /// Main thread: 会话已建立（SETUP 都过了）之后，控制面连续 25 秒没有任何请求。
+    /// 典型场景是 Wi-Fi 抖动后 iOS 静默丢掉会话：TCP 不报错，画面永远冻在最后一帧。
+    var onControlSilent: (() -> Void)?
+    /// Main thread: the _airplay._tcp mDNS record has been advertised. iOS resolves the
+    /// control port from this record when it handles 0x4301, so the accessory must not
+    /// answer 0x4301 before this fires.
+    var onAirPlayServiceRegistered: (() -> Void)?
     var onVideo: ((Data, VideoCodec) -> Void)?
     var onAirPlayReady: ((UUID) -> Void)?
     var onVideoOutputState: ((String) -> Void)?
@@ -209,14 +243,21 @@ final class NativeReceiver {
         let generation = self.generation
         do {
             let candidate = try NWListener(using: .tcp, on: port.flatMap(NWEndpoint.Port.init(rawValue:)) ?? .any)
+            let features = CarPlayInfo.features(audio: configuration.audioEnabled)
+            log(CWL("CarPlay 能力位 0x{1}（iOS 16 补丁版，第 26 位=0x4000000 已保留）", [String(format: "%llx", features)]))
             if let airPlayIdentity {
-                let features = CarPlayInfo.features(audio: configuration.audioEnabled)
                 let txt: [String: String] = ["deviceid": configuration.deviceID,
                     "features": String(format: "0x%x,0x%x", UInt32(truncatingIfNeeded: features), UInt32(truncatingIfNeeded: features >> 32)),
                     "flags": "0x4", "model": "TDSCarKit1,1", "srcvers": "509.11", "protovers": "1.1",
                     "pi": airPlayIdentity.identifier, "pk": airPlayIdentity.signingKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()]
                 candidate.service = NWListener.Service(name: configuration.name, type: "_airplay._tcp", txtRecord: NWTXTRecord(txt))
-                candidate.serviceRegistrationUpdateHandler = { [weak self] change in self?.log(CWL("Bonjour 注册状态：{1}", [String(describing: change)])) }
+                candidate.serviceRegistrationUpdateHandler = { [weak self] change in
+                    let text = String(describing: change)
+                    self?.log(CWL("Bonjour 注册状态：{1}", [text]))
+                    // Only the "add" state means the record is actually on the wire.
+                    guard text.lowercased().hasPrefix("add") else { return }
+                    DispatchQueue.main.async { [weak self] in self?.onAirPlayServiceRegistered?() }
+                }
             }
             listener = candidate
             candidate.stateUpdateHandler = { [weak self, weak candidate] state in
@@ -224,7 +265,9 @@ final class NativeReceiver {
                 switch state {
                 case .ready:
                     guard let actualPort = candidate.port?.rawValue else { self.fail(CWL("监听器未获得端口")); return }
+                    self.forgetArmed = true
                     self.log(CWL("原生 RTSP 监听器已在端口 {1} 就绪", [String(describing: actualPort)]))
+                    self.startWatchdog()
                     let advertiseDiscovery = self.airPlayIdentity != nil
                     DispatchQueue.main.async { [weak self] in
                         guard let self else { return }
@@ -251,17 +294,31 @@ final class NativeReceiver {
                 guard let self, self.generation == generation, self.listener === candidate,
                       self.connections.count < 8 else { connection.cancel(); return }
                 let id = UUID(); self.connections[id] = connection
-                let state = SessionState(credentials: self.airPlayIdentity)
+                let state = SessionState(credentials: self.airPlayIdentity, forget: { [weak self] in
+                    guard let self else { return false }
+                    let enabled = (UserDefaults.standard.object(forKey: "cw.forgetControllers") as? Bool) ?? true
+                    return enabled && self.forgetArmed
+                })
                 self.sessions[id] = state
                 if case .hostPort(let host, _) = connection.endpoint { state.peerAddress = "\(host)" }
                 connection.stateUpdateHandler = { [weak self, weak connection] update in
                     guard let self, let connection else { return }
                     switch update {
                     case .ready:
-                        self.log(CWL("收到控制连接"))
+                        self.log(CWL("收到控制连接（来自 {1}）", [state.peerAddress.isEmpty ? CWL("未知地址") : state.peerAddress]))
+                        state.countedInWatchdog = true
+                        self.markControlOpened()
+                        RTSPTrace.shared.beginSession(state.peerAddress.isEmpty ? "未知来源" : state.peerAddress)
                         DispatchQueue.main.async { [weak self] in self?.onControlConnected?() }
+                        self.armIdleCheck(connection, id: id, state: state)
                         self.receive(connection, id: id, state: state, configuration: configuration, identity: identity)
-                    case .failed, .cancelled:
+                    case .failed(let error):
+                        self.log(CWL("控制连接失败：{1}；{2}", [String(describing: error.localizedDescription), state.summary]))
+                        self.releaseControl(state)
+                        state.media?.stop(); self.sessions.removeValue(forKey: id); self.connections.removeValue(forKey: id)
+                    case .cancelled:
+                        self.log(CWL("控制连接已取消；{1}", [state.summary]))
+                        self.releaseControl(state)
                         state.media?.stop(); self.sessions.removeValue(forKey: id); self.connections.removeValue(forKey: id)
                     default: break
                     }
@@ -337,6 +394,9 @@ final class NativeReceiver {
     private func sendKeyFrameRequest() {
         guard keyframeWantedSince != nil else { return }
         guard let media = sessions.values.first(where: { $0.media?.hasEventChannel == true })?.media else { return }
+        // iPhone 还没协商 110 画面流时不要发关键帧请求：换回的 408 会打乱事件通道，
+        // 而且这时候本来就没有解码器在等帧，等画面流建立后自然会有关键帧。
+        guard media.readyForVideo else { return }
         keyframeAttempts += 1
         keyframeLastSent = .now()
         guard media.requestKeyFrame() else { return }
@@ -361,6 +421,7 @@ final class NativeReceiver {
         (try? AnnexB.units(in: accessUnit))?.contains { codec.isRandomAccess($0) } ?? false
     }
     private func stopOnQueue() {
+        stopWatchdog()
         DispatchQueue.main.async { [weak self] in self?.discoveryService?.stop(); self?.discoveryService = nil }
         generation = UUID(); listener?.cancel(); listener = nil
         videoOutput.stop()
@@ -392,31 +453,70 @@ final class NativeReceiver {
         var cipher: ControlCipher?
         var media: CarPlayMediaSession?
         var peerAddress = ""
-        init(credentials: AirPlayCredentials?) {
+        /// 这条连接是否已经计入看门狗的活动连接数（避免 .failed + .cancelled 重复扣减）。
+        var countedInWatchdog = false
+        // 诊断用：iPhone 到底发了多少字节、我们回了多少、停在哪个阶段一目了然。
+        var bytesIn = 0
+        var bytesOut = 0
+        var requestCount = 0
+        var lastRequest = "-"
+        var lastActivity = Date()
+        var openedAt = Date()
+        var idleToken = 0
+        var stallReported = false
+        var teardownReported = false
+        var didSetup = false
+        var closedLogged = false
+        var stageText: String {
+            if media != nil { return CWL("已 SETUP") }
+            if authenticated { return CWL("已认证未 SETUP") }
+            if cipher != nil { return CWL("已验证未认证") }
+            return CWL("未配对")
+        }
+        var summary: String {
+            CWL("收 {1} 字节 / 发 {2} 字节 / 请求 {3} 次 / 阶段 {4} / 最后 {5} / 持续 {6} 秒",
+                [String(bytesIn), String(bytesOut), String(requestCount), stageText, lastRequest,
+                 String(Int(Date().timeIntervalSince(openedAt)))])
+        }
+        init(credentials: AirPlayCredentials?, forget: @escaping () -> Bool) {
             if let credentials {
                 setup = PairSetup(identifier: credentials.identifier, signingKey: credentials.signingKey) {
                     try credentials.saveController($0, key: $1)
                 }
-                verify = PairVerify(identifier: credentials.identifier, signingKey: credentials.signingKey) {
-                    try? credentials.controller($0)
+                verify = PairVerify(identifier: credentials.identifier, signingKey: credentials.signingKey) { id in
+                    // 「假装不认识这个控制端」只在每次尝试的第一次 verify 生效：
+                    // 回一次 kTLVError_Unknown 让 iPhone 重新配对，配对完成后它会立刻再 verify 一次，
+                    // 那一次必须正常通过，否则又会被断开（v10 实测就是这么断的）。
+                    if forget() { return nil }
+                    return try? credentials.controller(id)
                 }
             }
         }
     }
     private func receive(_ connection: NWConnection, id: UUID, state: SessionState,
                          configuration: ReceiverConfiguration, identity: AccessoryIdentity) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 32768) { [weak self] data, _, complete, error in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, complete, error in
             guard let self, self.connections[id] != nil else { return }
             do {
                 if let data, !data.isEmpty {
+                    state.bytesIn += data.count
+                    state.lastActivity = Date()
+                    self.markControlActivity()
+                    self.log(CWL("控制通道 ← {1} 字节（{2}，累计 {3}）",
+                        [String(data.count), state.cipher == nil ? CWL("明文") : CWL("密文"), String(state.bytesIn)]))
+                    self.armIdleCheck(connection, id: id, state: state)
                     var input = data
                     while true {
                         let plaintext = try state.cipher?.receive(input) ?? input
                         guard let request = try state.parser.append(plaintext, maximumRequests: 1).first else { break }
+                        state.requestCount += 1
+                        state.lastRequest = "\(request.method) \(request.target.components(separatedBy: "?")[0])"
                         self.log(CWL("{1} {2} [{3} 字节]", [String(describing: request.method), String(describing: request.target.prefix(100)), String(describing: request.body.count)]))
                         let response = try self.respond(request, state: state, configuration: configuration, identity: identity)
+                        RTSPTrace.shared.record(request: request, response: response)
                         let encoded = response.encoded(for: request)
                         let wire = try state.cipher?.encrypt(encoded) ?? encoded
+                        state.bytesOut += wire.count
                         connection.send(content: wire, completion: .contentProcessed { [weak self] error in
                             if let error { self?.log(CWL("控制通道写入失败：{1}", [String(describing: error.localizedDescription)])); connection.cancel() }
                         })
@@ -425,17 +525,152 @@ final class NativeReceiver {
                             // M4 is plaintext. Only subsequent bytes use the negotiated record keys.
                             state.cipher = ControlCipher(readKey: keys.read, writeKey: keys.write)
                             input = state.parser.takeBufferedData()
-                            self.log(CWL("Pair-Verify 已通过，已启用加密控制"))
+                            self.log(CWL("Pair-Verify 已通过，已启用加密控制（已在解析器中缓存 {1} 字节）", [String(input.count)]))
                         }
                     }
                 }
-                if complete || error != nil { connection.cancel(); self.connections.removeValue(forKey: id) }
-                else { self.receive(connection, id: id, state: state, configuration: configuration, identity: identity) }
+                if complete || error != nil {
+                    if !state.closedLogged {
+                        state.closedLogged = true
+                        let reason = error.map { String(describing: $0.localizedDescription) } ?? CWL("对端正常关闭")
+                        self.log(CWL("控制连接结束：{1}；{2}", [reason, state.summary]))
+                    }
+                    let premature = !state.didSetup && state.requestCount > 0 && !state.stallReported
+                    connection.cancel(); self.sessions.removeValue(forKey: id); self.connections.removeValue(forKey: id)
+                    if premature {
+                        state.stallReported = true
+                        self.log(CWL("会话在 SETUP 之前就被 iPhone 关掉了，准备自动重连"))
+                        DispatchQueue.main.async { [weak self] in self?.onControlStalled?() }
+                    }
+                } else { self.receive(connection, id: id, state: state, configuration: configuration, identity: identity) }
             } catch {
-                self.log(CWL("控制连接被拒绝：{1}", [String(describing: error)])); connection.cancel(); self.connections.removeValue(forKey: id)
+                self.log(CWL("控制连接被拒绝：{1}；{2}", [String(describing: error), state.summary]))
+                connection.cancel(); self.sessions.removeValue(forKey: id); self.connections.removeValue(forKey: id)
             }
         }
     }
+    /// 每 3 秒检查一次空闲：iPhone 到底是不再发，还是我们把回应卡住了，靠这条日志区分。
+    private func armIdleCheck(_ connection: NWConnection, id: UUID, state: SessionState) {
+        state.idleToken += 1
+        let token = state.idleToken
+        let stamp = state.lastActivity
+        queue.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.connections[id] != nil, state.idleToken == token else { return }
+            guard state.lastActivity == stamp else { return }
+            let idle = Int(Date().timeIntervalSince(stamp))
+            self.log(CWL("控制连接空闲 {1} 秒；{2}", [String(idle), state.summary]))
+            if state.media == nil, idle >= 9, !state.stallReported {
+                state.stallReported = true
+                self.log(CWL("会话停滞：验证通过后 {1} 秒没有 SETUP，正在自动重连", [String(idle)]))
+                connection.cancel(); self.sessions.removeValue(forKey: id); self.connections.removeValue(forKey: id)
+                DispatchQueue.main.async { [weak self] in self?.onControlStalled?() }
+                return
+            }
+            self.armIdleCheck(connection, id: id, state: state)
+        }
+    }
+    // MARK: - 控制面静默看门狗
+
+    /// 控制连接建立：从现在开始才算「应该有流量」。
+    private func markControlOpened() {
+        let now = DispatchTime.now().uptimeNanoseconds / 1000
+        watchdogLock.lock()
+        controlCount += 1
+        lastControlMicros = now
+        silenceWarned = false
+        silenceRestartAsked = false
+        watchdogLock.unlock()
+    }
+
+    private func releaseControl(_ state: SessionState) {
+        guard state.countedInWatchdog else { return }
+        state.countedInWatchdog = false
+        markControlClosed()
+    }
+
+    private func markControlClosed() {
+        watchdogLock.lock()
+        controlCount = max(0, controlCount - 1)
+        if controlCount == 0 { lastControlMicros = 0 }
+        watchdogLock.unlock()
+    }
+
+    /// 任何一段控制通道数据都算「活着」。
+    private func markControlActivity() {
+        let now = DispatchTime.now().uptimeNanoseconds / 1000
+        watchdogLock.lock()
+        lastControlMicros = now
+        silenceWarned = false
+        silenceRestartAsked = false
+        watchdogLock.unlock()
+    }
+
+    private func startWatchdog() {
+        let now = DispatchTime.now().uptimeNanoseconds / 1000
+        watchdogLock.lock()
+        lastControlMicros = 0
+        queueAliveMicros = now
+        controlCount = 0
+        watchdogActive = true; silenceWarned = false; silenceRestartAsked = false; queueBlockedWarnedAt = 0
+        watchdogLock.unlock()
+        watchdog?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: watchdogQueue)
+        timer.schedule(deadline: .now() + 3, repeating: 3)
+        timer.setEventHandler { [weak self] in self?.watchdogTick() }
+        watchdog = timer
+        timer.resume()
+    }
+
+    private func stopWatchdog() {
+        watchdogLock.lock(); watchdogActive = false; watchdogLock.unlock()
+        watchdog?.cancel(); watchdog = nil
+    }
+
+    private func watchdogTick() {
+        watchdogLock.lock()
+        let active = watchdogActive
+        let last = lastControlMicros
+        let alive = queueAliveMicros
+        let count = controlCount
+        watchdogLock.unlock()
+        // 探针：看 RTSP 队列是否还能执行任务。
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.watchdogLock.lock()
+            self.queueAliveMicros = DispatchTime.now().uptimeNanoseconds / 1000
+            self.watchdogLock.unlock()
+        }
+        guard active, last > 0, count > 0 else { return }
+        let now = DispatchTime.now().uptimeNanoseconds / 1000
+        let idle = Int((now - last) / 1_000_000)
+        let stalled = Int((now - alive) / 1_000_000)
+        if stalled >= 9 {
+            watchdogLock.lock()
+            let lastWarn = queueBlockedWarnedAt
+            if now - lastWarn > 30_000_000_000 { queueBlockedWarnedAt = now }
+            watchdogLock.unlock()
+            if now - lastWarn > 30_000_000_000 {
+                log(CWL("⚠️ RTSP 队列已 {1} 秒没有执行任何任务（队列被卡死，不是 iPhone 不发数据）", [String(stalled)]))
+            }
+        }
+        guard idle >= 10 else { return }
+        watchdogLock.lock()
+        let warned = silenceWarned
+        if !warned { silenceWarned = true }
+        let ask = idle >= 25 && !silenceRestartAsked
+        if ask { silenceRestartAsked = true }
+        watchdogLock.unlock()
+        if !warned {
+            log(CWL("⚠️ 控制面 {1} 秒没有任何 RTSP 请求（iPhone 静默断流；RTSP 队列{2}）",
+                [String(idle), stalled < 9 ? CWL("仍正常") : CWL("已卡死")]))
+            DispatchQueue.main.async { [weak self] in self?.onLog?(CWL("⚠️ 控制面已静默 {1} 秒，画面会冻在最后一帧；若 25 秒仍未恢复会自动重建会话", [String(idle)])) }
+        }
+        if ask {
+            log(CWL("控制面静默 {1} 秒，自动重建 CarPlay 会话", [String(idle)]))
+            DispatchQueue.main.async { [weak self] in self?.onControlSilent?() }
+        }
+    }
+
     private func respond(_ request: RTSPRequest, state: SessionState, configuration: ReceiverConfiguration,
                          identity: AccessoryIdentity) throws -> RTSPResponse {
         switch (request.method, request.target.components(separatedBy: "?")[0]) {
@@ -444,9 +679,11 @@ final class NativeReceiver {
             guard state.cipher != nil, state.authenticated, let secret = state.verify?.mediaSecret else {
                 throw ProtocolError.malformed(CWL("在配件会话通过验证前收到 SETUP"))
             }
+            state.didSetup = true
             if state.media == nil {
                 let media = CarPlayMediaSession(queue: queue, secret: secret, peerAddress: state.peerAddress,
-                                                audioEnabled: configuration.audioEnabled, hevc: configuration.videoCodec == .h265)
+                                                audioEnabled: configuration.audioEnabled,
+                                                hevc: CarPlayInfo.effectiveCodec(configuration.videoCodec) == .h265)
                 media.onLog = { [weak self] in self?.log($0) }
                 if configuration.browserAudio {
                     media.onBrowserAudio = { [weak self] stream, buffer, stamp in
@@ -517,13 +754,41 @@ final class NativeReceiver {
             let fields = try TLV8.decode(request.body)
             log(CWL("Pair-Setup 状态 {1}，方法 {2}", [String(describing: fields[6]?.first ?? 0), String(describing: fields[0]?.first.map(String.init) ?? CWL("缺失"))]))
             let body = try setup.handle(request.body)
-            if setup.complete { log(CWL("Pair-Setup 已完成，已保存通过验证的控制端")) }
+            if setup.complete { forgetArmed = false; log(CWL("Pair-Setup 已完成，已保存通过验证的控制端（下一次 verify 将正常通过）")) }
             return RTSPResponse(body: body, contentType: "application/pairing+tlv8")
         case ("POST", "/pair-verify"):
             guard state.cipher == nil, let verify = state.verify else { throw ProtocolError.malformed(CWL("pair-verify 不可用")) }
-            return RTSPResponse(body: try verify.handle(request.body), contentType: "application/pairing+tlv8")
+            let body = try verify.handle(request.body)
+            if let fields = try? TLV8.decode(body), fields[7] != nil {
+                forgetArmed = false
+                log(CWL("已按「未知控制端」回复，等 iPhone 改用 pair-setup 重新配对"))
+            }
+            return RTSPResponse(body: body, contentType: "application/pairing+tlv8")
         case ("GET", "/info"), ("POST", "/info"):
+            // iPhone 这次的 GET /info 带了 245 字节的 plist body，说明它在「点名要什么」。
+            // 记下它到底问了哪些键，方便对照真实车机的 /info 应答。
+            if !request.body.isEmpty {
+                if let query = try? PropertyListSerialization.propertyList(from: request.body, format: nil) as? [String: Any] {
+                    let described = query.map { key, value -> String in
+                        let text = String(describing: value)
+                        return "\(key)=\(text.count > 80 ? String(text.prefix(80)) + "…" : text)"
+                    }.sorted().joined(separator: "; ")
+                    log(CWL("/info 请求内容：{1}", [described]))
+                } else {
+                    log(CWL("/info 请求内容无法解析为 plist（{1} 字节）", [String(request.body.count)]))
+                }
+            }
             let info = CarPlayInfo.build(configuration)
+            let resourceCount = ((info["modes"] as? [String: Any])?["resources"] as? [[String: Any]])?.count ?? 0
+            let audioFormatCount = (info["audioFormats"] as? [[String: Any]])?.count ?? 0
+            log(CWL("回应 /info：features=0x{1}，显示 {2}×{3}@{4}，资源 {5} 个，音频格式 {6} 种，编码 {7}，hevcInfo {8}，扩展 {9}",
+                [String(format: "%llx", CarPlayInfo.features(audio: configuration.audioEnabled)),
+                 String(describing: configuration.width), String(describing: configuration.height),
+                 String(describing: configuration.maxFPS), String(describing: resourceCount),
+                 String(describing: audioFormatCount),
+                 String(describing: CarPlayInfo.effectiveCodec(configuration.videoCodec).displayName),
+                 info["hevcInfo"] != nil ? CWL("已声明") : CWL("未声明"),
+                 String(describing: ((info["extendedFeatures"] as? [String]) ?? []).joined(separator: ","))]))
             return RTSPResponse(body: try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0),
                                 contentType: "application/x-apple-binary-plist")
         case ("POST", "/auth-setup"):
@@ -565,12 +830,29 @@ final class NativeReceiver {
             if let values = try? PropertyListSerialization.propertyList(from: request.body, format: nil) as? [String: Any] {
                 let types = (values["streams"] as? [[String: Any]])?.compactMap { ($0["type"] as? NSNumber)?.intValue }
                 log("CarPlay TEARDOWN details: keys=\(values.keys.sorted().joined(separator: ",")); streams=\(types.map { String(describing: $0) } ?? "absent (entire media session)")")
+                if types == nil {
+                    // 整会话拆除的正文只有 42 字节，把内容摊开来看有没有 reason 之类的线索。
+                    let dumped = values.sorted { $0.key < $1.key }.map { "\($0.key)=\(String(describing: $0.value))" }.joined(separator: "; ")
+                    let hex = request.body.map { String(format: "%02x", $0) }.joined()
+                    log("TEARDOWN 正文（整会话）：\(dumped.isEmpty ? "（无键值）" : dumped)；hex=\(hex)")
+                }
             } else {
                 log("CarPlay TEARDOWN details: no property-list dictionary; bytes=\(request.body.count)")
             }
+            // 画面已经出过之后的 TEARDOWN 是收尾（用户停止 CarPlay），不能再自动重启；
+            // 只有「协商完就被拆、一帧都没出」才值得换一组会话功能重试。
+            let hadVideo = state.media?.hasVideoStarted ?? false
             if try state.media?.teardown(request.body) == true {
                 state.media = nil
                 log("CarPlay TEARDOWN: all media stopped; control connection may remain open")
+                if !state.teardownReported {
+                    state.teardownReported = true
+                    if hadVideo {
+                        log("画面此前已出过，按用户结束会话处理，不自动重连")
+                    } else {
+                        DispatchQueue.main.async { [weak self] in self?.onSessionTornDown?() }
+                    }
+                }
             }
             return RTSPResponse()
         default:
@@ -578,5 +860,13 @@ final class NativeReceiver {
             return RTSPResponse(status: 501, reason: "Not Implemented")
         }
     }
-    private func log(_ message: String) { DispatchQueue.main.async { [weak self] in self?.onLog?(message) } }
+    /// 关键改动：日志先直接写进线程安全的 AppLog，再通知主线程刷界面。
+    /// 这样即使主线程被卡住，日志页（另一个队列）仍然能看到 RTSP 阶段发生了什么。
+    private static let logStamp: DateFormatter = {
+        let formatter = DateFormatter(); formatter.dateFormat = "HH:mm:ss"; return formatter
+    }()
+    private func log(_ message: String) {
+        AppLog.shared.append(Self.logStamp.string(from: Date()) + "  " + message)
+        DispatchQueue.main.async { [weak self] in self?.onLog?(message) }
+    }
 }

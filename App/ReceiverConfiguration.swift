@@ -21,7 +21,7 @@ struct ReceiverConfiguration {
     var videoOutputPort: UInt16?
     /// HTTPS (WebCodecs) port; nil disables it. Defaults to the HTTP port + 1.
     var secureVideoOutputPort: UInt16?
-    let deviceID: String
+    var deviceID: String
     /// Experimental CarLife output to a head unit; needs H.264 at or below 1920×1080.
     var carLifeEnabled = false
     /// Head unit IPv4 for CarLife discovery; nil sweeps the local network.
@@ -123,12 +123,17 @@ struct ReceiverConfiguration {
 
     static func persistentDeviceID() -> String {
         if let existing = UserDefaults.standard.string(forKey: "receiverDeviceID") { return existing }
+        let value = freshDeviceID()
+        UserDefaults.standard.set(value, forKey: "receiverDeviceID")
+        return value
+    }
+
+    /// 一次性的配件标识（MAC 形式）。用于验证 iOS 是否按标识缓存了上一次会话状态。
+    static func freshDeviceID() -> String {
         var random = [UInt8](repeating: 0, count: 6)
         _ = SecRandomCopyBytes(kSecRandomDefault, random.count, &random)
         random[0] = (random[0] | 2) & 0xfe
-        let value = random.map { String(format: "%02X", $0) }.joined(separator: ":")
-        UserDefaults.standard.set(value, forKey: "receiverDeviceID")
-        return value
+        return random.map { String(format: "%02X", $0) }.joined(separator: ":")
     }
 
     func validate(requiresLocalAddress: Bool = true, requiresWiFiCredentials: Bool = true) throws {

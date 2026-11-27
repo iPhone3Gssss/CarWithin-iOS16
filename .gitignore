@@ -3,6 +3,7 @@
 mfi/
 offline-mfi/
 IdentityImport/
+App/BundledIdentity/
 .env
 .env.*
 !.env.example
@@ -22,6 +23,7 @@ IdentityImport/
 .swiftpm/
 build/
 build-*/
+out/
 DerivedData/
 *.app/
 *.ipa

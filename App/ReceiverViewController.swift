@@ -14,6 +14,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let antBMS = ANTBMSController()
     private let bluetooth = BLEBootstrap()
     private let sameDevice = SameDeviceProbe()
+    /// _airplay._tcp 通告完成（本机 CarPlay 启动前需要等它）。
+    private var airPlayServiceRegistered = false
+    /// 推迟到通告完成后再执行的「创建配件端点」动作。
+    private var pendingAccessoryStart: (() -> Void)?
+    /// 本次启动的控制端口（自动重连时要用同一个）。
+    private var liveControlPort: UInt16?
+    /// 会话停滞后的自动重连次数，最多 3 次。
+    private var sameDeviceAttempts = 0
+    /// 控制面静默（iPhone 静默断流）后的自动重建次数，每次启动最多 2 次。
+    private var silentRestarts = 0
+    /// 启动时的「本机经 Wi-Fi 回连自身」自检。
+    private var networkSelfTest: NetworkSelfTest?
     private let transportProbe = DirectAccessoryTransport()
     private let controlBrowser = CarPlayControlBrowser()
     private let receiverBrowser = TDSCarKitReceiverBrowser()
@@ -113,6 +125,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 0 = normal, 1 = 30 FPS, 2 = also at most 720p. Raised by CWL("自动重启") when a browser keeps hitching.
     private var lightLevel = 0
     private var restartingAutomatically = false
+    /// 「跟随主接收屏幕」重启的时间戳：浏览器窗口抖动时不能连着重启会话（冷却 30 秒）。
+    private var lastScreenRestartAt: Date?
+    /// 本次会话的开始时间与是否已出过画面：没出画时绝不因尺寸变化重启，否则会杀掉正在协商的会话。
+    private var sessionStartedAt: Date?
+    private var sessionVideoStarted = false
+    /// 启动初始化是否已执行过（viewDidLoad 重复执行时用来挡住重复加载）。
+    private var didRunStartup = false
+    /// viewDidLoad 被执行的次数与本次界面实例序号，用于判断重复日志来自同一实例还是新实例。
+    private static var viewDidLoadCount = 0
+    private var instanceIndex = 0
     private var pendingRestartReason: String?
     private let appearanceControl = ChoiceMenu(items: ReceiverConfiguration.Appearance.allCases.map(\.title))
     /// CarPlay keys under the inline video.
@@ -388,6 +410,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        Self.viewDidLoadCount += 1
+        if instanceIndex == 0 { instanceIndex = Self.viewDidLoadCount }
         title = "CarWithin"
         navigationItem.largeTitleDisplayMode = .never
         view.backgroundColor = .systemGroupedBackground
@@ -647,10 +671,25 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             preferredWidth, stack.widthAnchor.constraint(lessThanOrEqualTo: scroll.frameLayoutGuide.widthAnchor, constant: -48),
             stack.widthAnchor.constraint(lessThanOrEqualToConstant: 720)
         ])
-        receiver.onLog = { [weak self] in self?.log($0) }; bluetooth.onLog = { [weak self] in self?.log($0) }
+        receiver.onLog = { [weak self] in self?.logUI($0) }; bluetooth.onLog = { [weak self] in self?.log($0) }
         receiver.onControlConnected = { [weak self] in self?.sameDevice.didConnectControl() }
+        receiver.onAirPlayServiceRegistered = { [weak self] in
+            guard let self else { return }
+            self.airPlayServiceRegistered = true
+            if let pending = self.pendingAccessoryStart {
+                self.pendingAccessoryStart = nil
+                self.log(CWL("AirPlay 通告完成，现在创建配件端点（_airplay 记录已先上线）"))
+                pending()
+            }
+            self.sameDevice.bonjourDidRegister()
+        }
         receiver.onVideo = { [weak self] data, codec in
             guard let self, self.running else { return }
+            if !self.sessionVideoStarted {
+                self.sessionVideoStarted = true
+                // 出画之后再评估窗口尺寸：协商期间跳过的那次「跟随主接收屏幕」，在这里补上。
+                self.scheduleScreenAdaptation()
+            }
             if self.outputMode == .airPlay { self.airPlayLastVideoAt = ProcessInfo.processInfo.systemUptime }
             // Nothing local is visible in the background without PiP: save the decoding work.
             // The browser output is fed before this callback and keeps running.
@@ -802,8 +841,20 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         wifiPathMonitor.pathUpdateHandler = { [weak self] _ in
             DispatchQueue.main.async { self?.refreshNetworkAddresses() }
         }
+        // 启动初始化只做一次：实测日志里「MFi 身份 / 构建版本 / 真机运行」整块会刷两遍，
+        // 说明 viewDidLoad 被重复执行过。重复执行会重复加载身份、重复注册通知、重复刷日志，
+        // 还会把正在运行时的按钮图标重置成 ▶︎。这里用标记挡住，并把实例序号写进日志便于确认。
+        guard !didRunStartup else {
+            log(CWL("⚠️ 界面初始化被重复执行（第 {1} 次，实例 {2}），已跳过启动初始化", [String(Self.viewDidLoadCount), String(instanceIndex)]))
+            if running { applyRunningAppearance() }
+            return
+        }
+        didRunStartup = true
         wifiPathMonitor.start(queue: DispatchQueue(label: "CarWithin.wifiPath"))
         loadIdentity()
+        MainThreadWatchdog.shared.start()
+        log(CWL("构建版本 {1} · 界面实例 {2} · 诊断版（/rtsp 报文、/viewers 浏览器状态；控制面静默自动重建、页面冻结自愈）",
+            [String(describing: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"), String(instanceIndex)]))
         loadWiFiPassword()
         modeChanged()
         #if targetEnvironment(macCatalyst)
@@ -813,12 +864,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         #else
         log(CWL("正在 iPhone/iPad 真机上运行"))
         #endif
+        // 先移除再注册，重复执行时不会叠加回调（否则 didBecomeActive 之类会被调用两次）。
+        NotificationCenter.default.removeObserver(self)
         NotificationCenter.default.addObserver(self, selector: #selector(willResignActive), name: UIApplication.willResignActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(becameActive), name: UIApplication.didBecomeActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(foregrounded), name: UIApplication.willEnterForegroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(backgrounded), name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(airPlayAudioRouteChanged),
             name: AVAudioSession.routeChangeNotification, object: nil)
+        updateTimer?.invalidate()
         updateTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             self?.checkForUpdates(manual: false)
         }
@@ -1601,7 +1655,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: soundOutput != .phone,
                 videoOutputPort: outputPort, secureVideoOutputPort: httpsPort,
                 deviceID: ReceiverConfiguration.persistentDeviceID())
-            if !restartingAutomatically { autoRestarts = 0; lightLevel = 0; reportedScreen = nil; primaryViewer = nil }
+            if !restartingAutomatically {
+                autoRestarts = 0; lightLevel = 0; reportedScreen = nil; primaryViewer = nil
+                lastScreenRestartAt = nil
+                // 每次手动启动都从用户设置出发：清掉上一轮 H.265 降级留下的编码覆盖。
+                CarPlayInfo.resetRuntimeOverrides()
+            }
             configureDisplay(&config)
             do { try config.validate() } catch {
                 log(CWL("无法启动本机 CarPlay：{1}", [String(describing: error.localizedDescription)]))
@@ -1617,21 +1676,136 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             if keepAliveSwitch.isOn { keepAlive.start() }
             view.endEditing(true)
             running = true; modeControl.isEnabled = false; setEditing(false)
+            sessionStartedAt = Date(); sessionVideoStarted = false
             startButton.setTitle(CWL("停止 CarPlay"), for: .normal)
             startButton.configuration?.image = UIImage(systemName: "stop.fill")
             statusLabel.text = CWL("正在启动本机 CarPlay…")
             UIApplication.shared.isIdleTimerDisabled = true
+            // 调试开关：每次都用新的配件标识，绕开 iOS 可能存在的「按标识缓存上一次会话」。
+            if UserDefaults.standard.bool(forKey: "cw.randomDeviceID") {
+                config.deviceID = ReceiverConfiguration.freshDeviceID()
+                log(CWL("调试开关：本次使用新的配件标识 {1}", [String(describing: config.deviceID)]))
+            }
             let startupID = UUID()
             localStartupID = startupID
+            airPlayServiceRegistered = false
+            sameDeviceAttempts = 0
+            silentRestarts = 0
+            // 会话已建立后 iPhone 静默断流（Wi-Fi 抖动最常见）：TCP 不报错，画面会永远冻在最后一帧。
+            // 这里自动重建一次会话，用户不用再去刷新浏览器「碰」回来。每次启动最多 2 次。
+            receiver.onControlSilent = { [weak self] in
+                guard let self, self.running, self.localStartupID == startupID else { return }
+                guard self.silentRestarts < 2 else {
+                    self.log(CWL("控制面仍然静默，已自动重建 2 次；请点「停止 CarPlay」后重新启动（或重启手机 Wi-Fi）"))
+                    return
+                }
+                self.silentRestarts += 1
+                self.log(CWL("控制面静默，自动重建 CarPlay 会话（第 {1}/2 次）", [String(self.silentRestarts)]))
+                self.sameDevice.stop()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                    guard let self, self.running, self.localStartupID == startupID else { return }
+                    var retry = config
+                    if let port = self.liveControlPort { retry.port = port }
+                    self.airPlayServiceRegistered = true
+                    self.receiver.rearmForget()
+                    self.sameDevice.start(configuration: retry, identity: identity)
+                }
+            }
+            // 会话停滞（验证通过但 iPhone 一直不发 SETUP）时自动重来一遍 iAP2 + 0x4301。
+            // 实测手动「停止/启动 CarPlay」能救回这种会话，这里把它自动化。
+            receiver.onControlStalled = { [weak self] in
+                guard let self, self.running, self.localStartupID == startupID, self.sameDeviceAttempts < 3 else { return }
+                self.sameDeviceAttempts += 1
+                self.log(CWL("会话停滞，自动重连第 {1}/3 次（重新建立配件端点并重发 0x4301）", [String(self.sameDeviceAttempts)]))
+                self.sameDevice.stop()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    guard let self, self.running, self.localStartupID == startupID else { return }
+                    var retry = config
+                    if let port = self.liveControlPort { retry.port = port }
+                    self.airPlayServiceRegistered = true
+                    self.receiver.rearmForget()
+                    self.sameDevice.start(configuration: retry, identity: identity)
+                }
+            }
+            // iPhone 用 TEARDOWN 拆掉整会话时，按阶梯自动再试，最多 3 次（严格有上限）：
+            //   级别 0 → 1：H.265 去掉 /info 里的 hevcInfo
+            //   级别 1 → 2：回落 H.264（一定能出画面）
+            //   级别 2 之后不再重试，避免像 v27 那样无限重连。
+            // 降级通过 CarPlayInfo 的运行时覆盖生效——NativeReceiver 在 listen() 时按值捕获了配置，
+            // 只是把重试用的 config 改掉，/info 仍然按老配置回（v27 实测三次回答一字不差）。
+            receiver.onSessionTornDown = { [weak self] in
+                guard let self, self.running, self.localStartupID == startupID else { return }
+                let defaults = UserDefaults.standard
+                let configuredCodec = CarPlayInfo.effectiveCodec(config.videoCodec)
+                let stage = CarPlayInfo.codecDegradeStage
+                let note: String
+                if stage == 0, configuredCodec == .h265 {
+                    CarPlayInfo.codecDegradeStage = 1
+                    defaults.set(true, forKey: "cw.omitHEVCInfo")
+                    note = CWL("H.265 第 1 级降级：/info 去掉 hevcInfo")
+                } else if stage <= 1, configuredCodec == .h265 {
+                    CarPlayInfo.codecDegradeStage = 2
+                    defaults.removeObject(forKey: "cw.omitHEVCInfo")
+                    defaults.set(VideoCodec.h264.rawValue, forKey: "cw.codecOverride")
+                    self.log(CWL("H.265 两次都被 iPhone 拆除，本轮回落到 H.264 编码"))
+                    note = CWL("H.265 第 2 级降级：编码回落 H.264")
+                } else {
+                    guard self.sameDeviceAttempts < 3 else {
+                        self.log(CWL("会话已连续被拆 {1} 次，不再自动重连；请点「停止 CarPlay」后重新启动", [String(self.sameDeviceAttempts)]))
+                        return
+                    }
+                    note = CWL("保持当前参数重试")
+                }
+                self.sameDeviceAttempts += 1
+                self.log(CWL("iPhone 用 TEARDOWN 拆掉了整个会话，自动重连第 {1}/3 次：{2}",
+                    [String(self.sameDeviceAttempts), note]))
+                self.sameDevice.stop()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                    guard let self, self.running, self.localStartupID == startupID else { return }
+                    var retry = config
+                    if let port = self.liveControlPort { retry.port = port }
+                    self.airPlayServiceRegistered = true
+                    self.receiver.rearmForget()
+                    self.sameDevice.start(configuration: retry, identity: identity)
+                }
+            }
             receiver.onListening = { [weak self] port in
                 guard let self, self.running, self.localStartupID == startupID else { return }
                 var live = config; live.port = port
+                self.liveControlPort = port
                 self.controlBrowser.start()
-                self.sameDevice.start(configuration: live, identity: identity)
+                self.sameDevice.startDelay = TimeInterval(SameDeviceProbe.configuredStartDelayMs()) / 1000
+                let beginAccessory = { [weak self] in
+                    guard let self, self.running, self.localStartupID == startupID else { return }
+                    self.log(CWL("创建配件端点，开始建立 iAP2"))
+                    self.sameDevice.start(configuration: live, identity: identity)
+                    if self.airPlayServiceRegistered { self.sameDevice.bonjourDidRegister() }
+                }
+                // 两次成功的会话里，_airplay 通告都比 iOS 的 0x4300 早 1-2 秒；
+                // 而所有失败的会话都是先收到 0x4300、通告晚一步。所以这里不让 iAP2 抢跑：
+                // 等 _airplay 记录真正上线后再创建配件端点，让 iOS 发询问时就能解析到它。
+                if self.airPlayServiceRegistered || UserDefaults.standard.bool(forKey: "cw.noAccessoryGate") {
+                    self.log(CWL("AirPlay 通告已完成，直接创建配件端点"))
+                    beginAccessory()
+                } else {
+                    self.log(CWL("先等 AirPlay 通告完成，再创建配件端点（避免 iOS 询问时服务尚未上线）"))
+                    self.pendingAccessoryStart = beginAccessory
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                        guard let self, let pending = self.pendingAccessoryStart else { return }
+                        self.pendingAccessoryStart = nil
+                        self.log(CWL("等待 AirPlay 通告超时，直接创建配件端点"))
+                        pending()
+                    }
+                }
             }
             prepareExternalOutput(configuration: config)
             receiver.start(configuration: config, identity: identity, preferredViewer: primaryViewer)
             watchStartupAddress(address)
+            networkSelfTest = NetworkSelfTest { [weak self] message in
+                self?.log(message)
+                self?.networkSelfTest = nil
+            }
+            networkSelfTest?.start(address: config.address)
             return
         }
         guard let identity else { return }
@@ -1758,6 +1932,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         hideFullscreen(); videoActions.isHidden = true; controlBar.isHidden = true
         displayedVideo = false; didRequestImmediatePiP = false
         videoSurface.reset(); inlineVideoContainer.isHidden = true
+        pendingAccessoryStart = nil
         receiver.onListening = nil; bluetooth.stop(); sameDevice.stop(); controlBrowser.stop(); receiver.stop()
         receiverBrowser.stop()
         modeControl.isEnabled = true
@@ -1817,10 +1992,22 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         refreshNetworkSummary()
         refreshVideoOutputSummary()
         startButton.isEnabled = identity != nil
-        startButton.configuration?.image = UIImage(systemName: "play.fill")
-        startButton.setTitle(remote ? CWL("连接到 iPad") : local ? CWL("启动本机 CarPlay") : CWL("启动 CarPlay 接收屏"), for: .normal)
-        statusLabel.text = identity == nil ? CWL("需要导入 MFi 身份") : remote ? CWL("请选择接收端") : CWL("准备就绪")
+        // 正在运行时重绘界面不能把「停止 CarPlay」改回「启动」。
+        if running {
+            applyRunningAppearance()
+        } else {
+            startButton.configuration?.image = UIImage(systemName: "play.fill")
+            startButton.setTitle(remote ? CWL("连接到 iPad") : local ? CWL("启动本机 CarPlay") : CWL("启动 CarPlay 接收屏"), for: .normal)
+            statusLabel.text = identity == nil ? CWL("需要导入 MFi 身份") : remote ? CWL("请选择接收端") : CWL("准备就绪")
+        }
         refreshCurrentNetwork(requestPermission: false)
+    }
+    /// 运行中的按钮外观（标题/图标/禁用模式选择），任何重绘之后都要还原成这个状态。
+    private func applyRunningAppearance() {
+        startButton.setTitle(CWL("停止 CarPlay"), for: .normal)
+        startButton.configuration?.image = UIImage(systemName: "stop.fill")
+        startButton.isEnabled = true
+        modeControl.isEnabled = false
     }
     private func setEditing(_ value: Bool) {
         [nameField, ipField, ssidField, passwordField, channelField, videoOutputPortField, secureVideoOutputPortField].forEach { $0.isEnabled = value }
@@ -1877,7 +2064,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if running, keepAliveSwitch.isOn { keepAlive.start() }
         if let reason = pendingRestartReason {
             pendingRestartReason = nil
-            restartCarPlay(reason: reason, forPerformance: true)
+            restartCarPlay(reason: reason)
         } else {
             scheduleScreenAdaptation()
         }
@@ -1917,17 +2104,28 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         screenAdaptation?.cancel(); screenAdaptation = nil
         guard running, reportedScreen != nil, modeControl.selectedSegmentIndex == 1 else { return }
         // Refresh rate and viewport reports can arrive separately. Apply the settled plan once.
+        // 3 秒稳定期：全屏切换、拖窗口、浏览器工具栏出现都会连报几次尺寸，太短会把会话拆好几次。
         let work = DispatchWorkItem { [weak self] in self?.adaptToPrimaryScreen() }
         screenAdaptation = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
     }
 
     private func adaptToPrimaryScreen() {
         guard running, UIApplication.shared.applicationState == .active,
               let screen = reportedScreen, let live = liveDisplay else { return }
+        // 关掉「自动重启」时，任何自动重启都不做——这条路径以前漏掉了这个判断。
+        guard autoRestartSwitch.isOn else { return }
+        // 会话还没出画时不动它：此刻重启会把刚建立的会话杀掉，而 iPhone 释放旧会话还要十几秒，
+        // 实测过一次 39 秒黑屏就是「重启 → 尺寸又变 → 再重启」叠出来的。
+        let age = sessionStartedAt.map { Date().timeIntervalSince($0) } ?? .greatestFiniteMagnitude
+        if !sessionVideoStarted && age < 25 {
+            log(CWL("窗口尺寸已上报，但本会话尚未出画（{1} 秒），先不重启", [String(describing: Int(age))]))
+            return
+        }
         let wanted = planDisplay(for: screen)
-        // Ignore differences under 4 %: rounding, or a browser bar appearing.
-        func near(_ a: Int, _ b: Int) -> Bool { abs(a - b) * 25 <= max(a, b) }
+        // Ignore differences under 8 %: rounding, browser bars, or a fullscreen switch that only
+        // buys a few percent. 1198×768 ↔ 1280×720 这类互相触发过的抖动都落在噪声里。
+        func near(_ a: Int, _ b: Int) -> Bool { abs(a - b) * 12 <= max(a, b) }
         let sizeChanged = !(near(wanted.width, live.width) && near(wanted.height, live.height))
         var changes: [String] = []
         if sizeChanged { changes.append("\(live.width)×\(live.height) → \(wanted.width)×\(wanted.height)") }
@@ -1935,6 +2133,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if wanted.codec != live.codec { changes.append("\(live.codec.displayName) → \(wanted.codec.displayName)") }
         if wanted.iconWidthMM != live.iconWidthMM { changes.append(CWL("图标大小")) }
         guard !changes.isEmpty else { return }
+        // 冷却 30 秒：两次尺寸自适应重启之间要留出恢复时间，冷却期内到点再试一次。
+        if let last = lastScreenRestartAt, Date().timeIntervalSince(last) < 30 {
+            let wait = 30 - Date().timeIntervalSince(last)
+            log(CWL("窗口尺寸变化要等 {1} 秒冷却后再跟随，本次先不动会话", [String(describing: Int(wait.rounded()))]))
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in self?.scheduleScreenAdaptation() }
+            return
+        }
+        lastScreenRestartAt = Date()
         restartCarPlay(reason: CWL("跟随主接收屏幕（{1}）", [String(describing: changes.joined(separator: "，"))]))
     }
     private func browserStruggling(peer: String, reason: String) {
@@ -1949,15 +2155,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         guard UIApplication.shared.applicationState == .active else {
             pendingRestartReason = reason; log(CWL("回到 CarWithin 后重启：{1}", [String(describing: reason)])); return
         }
-        restartCarPlay(reason: reason, forPerformance: true)
+        restartCarPlay(reason: reason)
     }
-    private func restartCarPlay(reason: String, forPerformance: Bool = false) {
+    private func restartCarPlay(reason: String) {
         guard running, modeControl.selectedSegmentIndex == 1 else { return }
-        if forPerformance {
-            guard autoRestarts < 2 else { return }
-            autoRestarts += 1
+        // 所有自动重启共用同一额度（每次启动最多 2 次）：尺寸自适应以前不受限，能连着把会话拆两次。
+        guard autoRestarts < 2 else {
+            log(CWL("本次连接已自动重启 2 次，不再重启：{1}", [String(describing: reason)]))
+            return
         }
-        log(CWL("自动重启 CarPlay：{1}", [String(describing: reason)]))
+        autoRestarts += 1
+        log(CWL("自动重启 CarPlay：{1}（第 {2}/2 次）", [String(describing: reason), String(describing: autoRestarts)]))
         let keepScreen = reportedScreen, keepViewer = primaryViewer, level = lightLevel, count = autoRestarts
         stop()
         statusLabel.text = CWL("正在按新的画面设置重启 CarPlay…")
@@ -2020,12 +2228,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     @objc private func copyLog() { UIPasteboard.general.string = lines.joined(separator: "\n") }
     private func log(_ message: String) {
         let timestamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-        lines.append("\(timestamp)  \(message)"); if lines.count > 200 { lines.removeFirst(lines.count - 200) }
+        AppLog.shared.append("\(timestamp)  \(message)")
+        logUI(message, timestamp: timestamp)
+        NSLog("[CarWithin] %@", message)
+    }
+    /// 只刷界面，不再写 AppLog（接收器已经在自己的队列里写过了，避免重复行）。
+    private func logUI(_ message: String, timestamp: String? = nil) {
+        let stamp = timestamp ?? DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+        lines.append("\(stamp)  \(message)"); if lines.count > 200 { lines.removeFirst(lines.count - 200) }
         if logView.window != nil {
             logView.text = lines.joined(separator: "\n")
             if !logView.text.isEmpty { logView.scrollRangeToVisible(NSRange(location: logView.text.utf16.count - 1, length: 1)) }
         }
-        NSLog("[CarWithin] %@", message)
     }
 }
 

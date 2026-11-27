@@ -21,7 +21,7 @@ import Foundation
 enum BrowserReceiverPage {
     /// Sent with hello/format. An open page from an older app build reloads itself,
     /// because its in-page reconnect would otherwise keep running the old script.
-    static var version: String { "1.0.2-" + (CarWithinLanguage.isEnglish ? "en" : "zh") }
+    static var version: String { "1.0.3-" + (CarWithinLanguage.isEnglish ? "en" : "zh") }
     static var html: Data {
         if CarWithinLanguage.isEnglish,
            let url = Bundle.main.url(forResource: "Receiver.en", withExtension: "html"),
@@ -509,8 +509,10 @@ function trim(force){
  const b=source.buffered;if(!b.length)return false;
  const start=b.start(0),now=video.currentTime;let cut=null;
  // Only cut up to a keyframe that stays in the buffer; everything after it decodes on its own.
- for(const k of keyTimes)if(k<=now-(force?0.05:1))cut=k;
- if(cut===null||cut-start<(force?0.1:4))return false;
+ // Stay well clear of the playhead: removing the very frame being shown makes Safari detach its
+ // renderer, and the picture then stays frozen while the media clock keeps running.
+ for(const k of keyTimes)if(k<=now-(force?0.05:4))cut=k;
+ if(cut===null||cut-start<(force?0.1:8))return false;
  // Half a frame of margin: cut is a float sum and must never land past the IDR's own timestamp.
  source.remove(start,cut-frameSeconds/2);keyTimes=keyTimes.filter(k=>k>=cut);return true;
 }
@@ -555,6 +557,13 @@ setInterval(()=>{
  if(useWebCodecs||!source||!source.buffered.length)return;
  const b=source.buffered,end=b.end(b.length-1),now=video.currentTime,lag=end-now;
  if(now<b.start(0)-0.01){video.currentTime=b.start(0);return}
+ // Playhead outside every buffered range (a trimmed or jumped range closed under it): the element
+ // keeps showing the last picture forever and currentTime stops, which no other check notices.
+ if(end>now+0.05){
+  let inside=false;
+  for(let i=0;i<b.length;i++)if(now>=b.start(i)-0.05&&now<=b.end(i)+0.05){inside=true;break}
+  if(!inside){hitch('播放位置越界');video.currentTime=Math.max(b.start(b.length-1),end-0.05)}
+ }
  const latest=keyTimes.length?keyTimes[keyTimes.length-1]:null;
  if(lag>P.jump){hitch('延迟过高');if(latest!==null&&latest>now+0.5)video.currentTime=latest+frameSeconds/2;else if(!jumpOnKey){jumpOnKey=true;askKey('延迟过高')}}
  video.playbackRate=lag>P.faster?1.5:lag>P.fast?1.15:1;
@@ -569,6 +578,74 @@ setInterval(()=>{
  // CarPlay sends one IDR per session: ask for a fresh one now and then so old data can be trimmed.
  if(performance.now()-lastKeyAt>20000&&end-b.start(0)>25){lastKeyAt=performance.now();askKey('定期刷新缓冲')}
 },250);
+
+// ---------- liveness watchdog ----------
+// Safari's media pipeline can stop presenting pictures while the clock keeps running (an MSE range
+// closed under the playhead, the renderer detached, the decoder wedged). No readyState or
+// currentTime check fires then, so the picture stays frozen until the page is reloaded. Watch
+// *presented frames* instead and repair the pipeline in place, without a manual refresh.
+function bufferedEnd(){try{return source&&source.buffered.length?source.buffered.end(source.buffered.length-1):0}catch(e){return 0}}
+// requestVideoFrameCallback fires once per picture the browser actually presents, which is exactly
+// the signal a frozen picture stops producing. Fall back to getVideoPlaybackQuality when absent.
+let presentedCallbacks=0,hookedVideoFrames=false;
+function hookVideoFrames(){
+ if(hookedVideoFrames||typeof video.requestVideoFrameCallback!=='function')return;
+ hookedVideoFrames=true;
+ const onFrame=()=>{presentedCallbacks++;video.requestVideoFrameCallback(onFrame)};
+ video.requestVideoFrameCallback(onFrame);
+}
+function presentedFrames(){
+ if(useWebCodecs)return framesDrawn;
+ hookVideoFrames();
+ if(hookedVideoFrames)return presentedCallbacks;
+ const q=video.getVideoPlaybackQuality?video.getVideoPlaybackQuality():null;
+ return q&&typeof q.totalVideoFrames==='number'?q.totalVideoFrames:-1
+}
+let presentedAt=performance.now(),presentedValue=-1,freezeSince=0,freezeStage=0,freezeTimes=[];
+function softRecover(reason){
+ try{
+  if(!useWebCodecs){
+   const end=bufferedEnd();
+   if(end>video.currentTime+0.02)video.currentTime=end-0.02;
+   video.play().catch(()=>{});
+  }else recoverWC();
+ }catch(e){}
+ askKey(reason);
+}
+setInterval(()=>{
+ if(document.hidden||!shown||!receiverReady)return;
+ if(!useWebCodecs&&video.paused)return;
+ const n=presentedFrames();if(n<0)return;
+ const now=performance.now();
+ if(n!==presentedValue){presentedValue=n;presentedAt=now;freezeSince=0;freezeStage=0;return}
+ const idle=now-presentedAt;
+ if(idle<3000)return;
+ if(!freezeSince){
+  freezeSince=now;freezeStage=1;lastKeyAt=0;
+  report('error',`画面冻结 ${(idle/1000).toFixed(1)}s（${useWebCodecs?'WebCodecs':'MSE'}，就绪 ${video.readyState}，暂停 ${video.paused}，当前 ${(useWebCodecs?0:video.currentTime).toFixed(2)}，缓冲 ${(useWebCodecs?0:bufferedEnd()).toFixed(2)}，队列 ${queue.length}，追加中 ${source?source.updating:'-'}）→ 就地恢复`);
+  softRecover('画面冻结');return
+ }
+ if(now-freezeSince<2500||freezeStage>1)return;
+ freezeStage=2;freezeTimes=freezeTimes.filter(t=>now-t<120000);freezeTimes.push(now);
+ report('error',`画面仍未恢复（${((now-presentedAt)/1000).toFixed(1)}s，2 分钟内第 ${freezeTimes.length} 次）→ 自动重建播放器`);
+ if(freezeTimes.length>=3){
+  const k='carwithin.reloads';
+  let list=[];try{list=JSON.parse(sessionStorage.getItem(k)||'[]')}catch(e){}
+  list=list.filter(t=>Date.now()-t<300000);
+  if(list.length>=2){report('error','自动刷新 2 次仍未恢复，停止自动刷新（请重启 CarPlay）');freezeStage=3;return}
+  list.push(Date.now());try{sessionStorage.setItem(k,JSON.stringify(list))}catch(e){}
+  location.reload();return
+ }
+ // MSE 上第二次重建仍然冻结：改用 WebCodecs 重建（手动刷新后走 WebCodecs 就一直没问题，
+ // 这里把那次「刷新」自动化掉；HTTP 页面没有 WebCodecs，canWebCodecs 为 false 时不动）。
+ if(!useWebCodecs&&canWebCodecs){useWebCodecs=true;preference('sessionStorage','carwithin.mse','0');report('info','改用 WebCodecs 重建播放器')}
+ restart('画面冻结，自动重建播放器');
+},500);
+// Heartbeat: the iPhone log then knows whether packets reached this page and whether pictures moved.
+setInterval(()=>{
+ if(!receiverReady)return;
+ send({type:'hb',frames:presentedFrames(),hidden:document.hidden,rs:video.readyState,ct:useWebCodecs?0:video.currentTime,be:useWebCodecs?0:bufferedEnd(),paused:video.paused,q:queue.length,up:useWebCodecs?false:!!(source&&source.updating)});
+},2000);
 
 // ---------- stats ----------
 let lastStatsAt=performance.now(),lastDrawn=0;

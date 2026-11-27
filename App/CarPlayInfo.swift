@@ -17,12 +17,46 @@ enum CarPlayInfo {
     private static let displayFeatureHighFidelityTouch = 0x08
     static let defaultWidthPhysicalMM = 200
 
-    static func features(audio: Bool) -> UInt64 { audio ? 0x615653aee2 : 0x615653aee2 & ~UInt64(0x10004540a00) }
+    // 实测结论（iPhone 13 Pro / iOS 16.6.1）：把第 26 位（0x4000000）补回来之后，
+    // iPhone 连 7000 端口都不再拨号，比原来更差。历史对照：
+    //   无 bit26（本式）→ 0x4301 后 1 秒内收到控制连接（12:12、12:13、12:20 三次均如此）
+    //   有 bit26（音频开 0x615653aee2 / 手工补位 0x615603a4e2）→ 45 秒全程无控制连接（12:34、12:58）
+    // 因此保持官方原式，不再补这一位。可用调试接口 /features?bit26=1|0 临时 A/B。
+    static func features(audio: Bool) -> UInt64 {
+        var value: UInt64 = audio ? 0x615653aee2 : 0x615653aee2 & ~UInt64(0x10004540a00)
+        if let forced = UserDefaults.standard.object(forKey: "cw.bit26") as? Bool {
+            value = forced ? (value | 0x4000_0000) : (value & ~UInt64(0x4000_0000))
+        }
+        return value
+    }
 
     /// 30–60 in steps of 5 (round half up), as the iPhone expects for maxFPS.
     static func sanitizedFPS(_ fps: Int) -> Int {
         let clamped = min(60, max(30, fps))
         return ((clamped - 30) + 2) / 5 * 5 + 30
+    }
+
+    /// 运行时覆盖：H.265 被 iPhone 拆会话后的降级阶梯用，不写进持久配置。
+    /// 之前把 codec/omit 放在 ReceiverConfiguration 里，但 NativeReceiver 在 listen() 时就把
+    /// 配置按值捕获了，重发 0x4301 并不会换配置，/info 永远按老配置回（v27 实测三次都一样）。
+    static func effectiveCodec(_ configured: VideoCodec) -> VideoCodec {
+        UserDefaults.standard.string(forKey: "cw.codecOverride").flatMap(VideoCodec.init(rawValue:)) ?? configured
+    }
+    /// H.265 时 /info 是否声明 hevcInfo（降级第 1 级会关掉它）。
+    static var omitHEVCInfo: Bool { UserDefaults.standard.bool(forKey: "cw.omitHEVCInfo") }
+    /// 只在显式开启时才回「提议 ∩ 支持」；默认只回 viewAreas。
+    /// /info 只有一块显示，声明 altScreen/mainBuffered 就是合约违约，iOS 拿到 /info 立刻拆会话。
+    static var fullSessionFeatures: Bool { UserDefaults.standard.bool(forKey: "cw.fullFeatures") }
+    /// 本次启动的编码降级级别：0=按设置，1=去掉 hevcInfo，2=回落 H.264。
+    static var codecDegradeStage: Int {
+        get { UserDefaults.standard.integer(forKey: "cw.codecDegradeStage") }
+        set { UserDefaults.standard.set(newValue, forKey: "cw.codecDegradeStage") }
+    }
+    static func resetRuntimeOverrides() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: "cw.codecOverride")
+        defaults.removeObject(forKey: "cw.omitHEVCInfo")
+        defaults.removeObject(forKey: "cw.codecDegradeStage")
     }
 
     static func build(_ config: ReceiverConfiguration) -> [String: Any] {
@@ -55,7 +89,8 @@ enum CarPlayInfo {
             "keepAliveLowPower": false, "keepAliveSendStatsAsBody": false, "modes": modes,
             "extendedFeatures": ["vocoderInfo", "enhancedRequestCarUI"],
             "displays": [display], "hidDevices": hidDevices]
-        if config.videoCodec == .h265 { info["hevcInfo"] = [String: Any]() }
+        let codec = effectiveCodec(config.videoCodec)
+        if codec == .h265, !omitHEVCInfo { info["hevcInfo"] = [String: Any]() }
         if let icon = config.oemIconPNG, let size = vehicleButtonSize(in: config) {
             // The car button on the CarPlay home screen; tapping it sends requestUI.
             info["oemIconVisible"] = true

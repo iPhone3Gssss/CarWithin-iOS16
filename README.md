@@ -4,6 +4,15 @@
 
 [![Platform: iOS 16.0+](https://img.shields.io/badge/iOS-16.0%2B-blue)](#下载与安装) [![Status: released](https://img.shields.io/badge/status-released-brightgreen)](#快速开始) [![Release](https://img.shields.io/github/v/release/xmz28/CarWithin?label=release)](https://github.com/xmz28/CarWithin/releases/latest)
 
+> **本仓库是 iOS 16.6.1 兼容分支（v17 / build 30）**，基线为上游 tag `v1.0.5`（build 17）。
+> 改动目的是让「本机 CarPlay」在 **iPhone 13 Pro / iOS 16.6.1 / TrollStore 未签名安装**上可用：
+> 手机与浏览器都能出画、有伴音、触控可用，H.264 与 H.265 都能连上，长时间运行不冻屏。
+>
+> 相对原版 1.0.5 的**逐文件改动清单、每个坑的根因、构建步骤与实测状态**见
+> **[docs/ios16-compat.md](docs/ios16-compat.md)**（12 个源码文件修改 + 7 处新增，commit 共 24 个文件）。
+> 本仓库不含官方 IPA、`App/BundledIdentity/` 身份文件（含私钥）与构建产物。
+
+
 CarWithin 在同一台 iPhone 上启动、显示和触控本机 CarPlay。你可以直接在 iPhone 上用导航、音乐等 CarPlay 应用，也可以把画面送到同一局域网的车机浏览器、平板、电脑或另一台手机。浏览器接收支持触控回传。
 
 ![CarWithin 连接示意图：iPhone 本机显示，也可输出到浏览器、无线 CarLife、兼容仪表或实验性 AirPlay。](docs/images/carwithin-connections-zh.png)

@@ -103,12 +103,34 @@ final class CarPlayMediaSession {
             timing = try MediaTiming(queue: queue, peerAddress: peerAddress, peerPort: UInt16(timingPort))
             let listener = try MediaTCPListener(queue: queue, peerAddress: peerAddress); eventListener = listener
             listener.onConnection = { [weak self] connection in self?.acceptEvent(connection) }
-            if let proposed = values["features"] as? [String] {
+            let proposed = values["features"] as? [String]
+            if let proposed {
                 onLog?(CWL("iPhone 提议的会话功能：{1}", [String(describing: proposed.joined(separator: ", "))]))
             }
-            let features = hevc ? ["hevc", "viewAreas"] : ["viewAreas"]
+            // CarPlay 的画面在 AirPlay 里走「备用屏」通道：真实车机都会确认 altScreen / mainBuffered，
+            // 只回 viewAreas 时 iPhone 认不出可用屏幕，后续不会发 110 屏幕流（v7 实测就是这种情况）。
+            // 默认回「iPhone 提议 ∩ 我们支持」，可用 /features?session=limited 退回只回 viewAreas 做对照。
+            var supported: Set<String> = ["uiContext", "viewAreas", "cornerMasks", "focusTransfer",
+                                          "mainBuffered", "altScreen", "enhancedSiri", "h.264Level5.1"]
+            if hevc { supported.insert("hevc") }
+            // 默认只回 viewAreas 一类基础功能：/info 只有一块显示，声明 altScreen/mainBuffered
+            // 就是合约违约，iPhone 拿到 /info 立刻 TEARDOWN。要 A/B 用 /features?session=full。
+            // 这里不再读持久化的 cw.limitedFeatures：旧版本留下的 false 会让每次会话都在
+            // 「声明 altScreen 却兑不出两显示树」的违约状态下启动（v27 首轮就是这么翻车的）。
+            let limited = !CarPlayInfo.fullSessionFeatures
+            let features: [String]
+            if limited {
+                // 选了 H.265 时 /info 会带 hevcInfo；此时会话功能里也必须确认 hevc，
+                // 否则 iOS 拿到 /info 发现「声明不支持 hevc、却给了 hevcInfo」，与 altScreen 那次
+                // 一样判定合约违约，立刻 TEARDOWN（v26 实测：H.265 每次都在 /info 后 0.07 秒拆会话）。
+                features = (proposed ?? []).filter { $0 == "viewAreas" || ($0 == "hevc" && hevc) }
+            } else if let proposed, !proposed.isEmpty {
+                features = proposed.filter { supported.contains($0) }
+            } else {
+                features = hevc ? ["hevc", "viewAreas"] : ["viewAreas"]
+            }
             response = ["eventPort": listener.port, "timingPort": timing!.port, "enabledFeatures": features]
-            onLog?(CWL("事件/时钟同步监听器已就绪：{1}/{2}", [String(describing: listener.port), String(describing: timing!.port)]))
+            onLog?(CWL("事件/时钟同步监听器已就绪：{1}/{2}（本次 SETUP 无 streams，已回应 enabledFeatures={3}{4}）", [String(describing: listener.port), String(describing: timing!.port), String(describing: features.joined(separator: ",")), limited ? CWL("，对照模式") : ""]))
         }
         return try PropertyListSerialization.data(fromPropertyList: response, format: .binary, options: 0)
     }
@@ -122,7 +144,10 @@ final class CarPlayMediaSession {
         }
     }
     private func acceptEvent(_ connection: MediaTCPConnection) {
-        guard event == nil else { connection.stop(); return }
+        // iOS 16 上事件通道会「先连、断、再连」：第二次连接到达时槽位里还是旧连接，
+        // 直接拒掉新连接会让槽位最终为空，hasEventChannel 恒 false，关键帧请求永远不发。
+        // 改成顶替旧连接（stop() 不触发 onClose，回调都在同一串行队列上）。
+        if let old = event { old.stop() }
         event = connection
         eventCipher = ControlCipher(readKey: PairVerify.derive(secret, salt: "Events-Salt", info: "Events-Read-Encryption-Key"),
             writeKey: PairVerify.derive(secret, salt: "Events-Salt", info: "Events-Write-Encryption-Key"))
@@ -143,6 +168,11 @@ final class CarPlayMediaSession {
         flushNightMode()
     }
     var hasEventChannel: Bool { event != nil && eventCipher != nil }
+    /// 画面是否真的开始过：用来区分「iPhone 判定协商失败拆会话」和「用户主动停止」。
+    var hasVideoStarted: Bool { videoPackets > 0 }
+    /// iPhone 是否已经为 110 画面流协商好端口。没有端口时发关键帧请求只会换回 408，
+    /// 实测会把事件通道搅乱（v23 第二次会话因此多停了 45 秒）。
+    var readyForVideo: Bool { videoListener != nil }
     /// Full multitouch state: every slot is reported each time; missing slots report up.
     func touch(_ contacts: [CarPlayInfo.TouchContact]) {
         _ = sendHID(CarPlayInfo.HID.touch, CarPlayInfo.touchReport(contacts), label: CWL("触控"))

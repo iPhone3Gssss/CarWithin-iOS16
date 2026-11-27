@@ -42,6 +42,15 @@ final class VideoOutputServer {
         var gaps = 0
         var pendingBytes = 0
         var reportedMessages = 0
+        /// 页面每 2 秒上报一次「已呈现的帧数」：帧数不涨而会话仍在推流，就是页面侧画面冻结。
+        var presentedFrames = -1
+        var presentedStillSince: Date?
+        var freezeLoggedAt: Date?
+        var lastHeartbeatAt: Date?
+        var heartbeats = 0
+        /// 已经推给这个浏览器的视频包数。和页面回报的「已呈现帧」对比，
+        /// 就能判断冻帧是「我们没发」还是「发了但浏览器没画」。
+        var sentFrames = 0
         var fragmentSequence: UInt32 = 1
         var decodeTime: UInt64 = 0
         /// True while this viewer holds at least one CarPlay finger.
@@ -296,7 +305,8 @@ final class VideoOutputServer {
         let lines = headerText.components(separatedBy: "\r\n")
         let request = lines.first?.split(separator: " ") ?? []
         guard request.count == 3 else { reject(client, status: "405 Method Not Allowed"); return }
-        let path = String(request[1]).split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
+        let rawTarget = String(request[1])
+        let path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
         guard request[0] == "GET" else {
             #if DEBUG
             logAirPlayRequest(from: client.peer, method: String(request[0]), path: path, status: 405)
@@ -309,6 +319,126 @@ final class VideoOutputServer {
             headers[String(line[..<colon]).lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
         }
         client.buffer.removeAll(keepingCapacity: false)
+        // 调试开关：不用重装就能切换 features 第 26 位，用于 A/B 验证。
+        //   /features            查看当前值
+        //   /features?bit26=1    强制带上第 26 位
+        //   /features?bit26=0    强制清掉第 26 位
+        //   /features?bit26=off  恢复官方原始行为
+        // 改完需要在 App 里重新「启动 CarPlay」才生效。
+        if path == "/features" {
+            let query = URLComponents(string: rawTarget)?.queryItems ?? []
+            if let raw = query.first(where: { $0.name == "bit26" })?.value {
+                if raw == "off" || raw == "reset" {
+                    UserDefaults.standard.removeObject(forKey: "cw.bit26")
+                } else {
+                    UserDefaults.standard.set(raw == "1" || raw == "true", forKey: "cw.bit26")
+                }
+            }
+            // /features?session=limited 只回 viewAreas（默认）；session=full 才回「提议 ∩ 支持」。
+            if let raw = query.first(where: { $0.name == "session" })?.value {
+                UserDefaults.standard.set(raw == "full", forKey: "cw.fullFeatures")
+            }
+            // /features?repair=1|0：是否每次会话都让 iPhone 重新配对（默认 1）。
+            if let raw = query.first(where: { $0.name == "repair" })?.value {
+                UserDefaults.standard.set(raw == "1" || raw == "on", forKey: "cw.forgetControllers")
+            }
+            let forced = UserDefaults.standard.object(forKey: "cw.bit26").map { String(describing: $0) } ?? "unset（官方原始行为）"
+            let session = CarPlayInfo.fullSessionFeatures
+                ? "full（提议 ∩ 支持，含 altScreen/mainBuffered，会触发合约违约）" : "limited（只回 viewAreas 等基础功能，默认）"
+            let repair = ((UserDefaults.standard.object(forKey: "cw.forgetControllers") as? Bool) ?? true) ? "1（每次重新配对）" : "0（沿用已有配对）"
+            let codecOverride = UserDefaults.standard.string(forKey: "cw.codecOverride") ?? "unset"
+            let omit = CarPlayInfo.omitHEVCInfo ? CWL("已关闭") : CWL("已声明")
+            let text = "bit26=\(forced)\nsessionFeatures=\(session)\nforceRepair=\(repair)\n"
+                + "codecOverride=\(codecOverride)\nhevcInfo=\(omit)\ncodecDegradeStage=\(CarPlayInfo.codecDegradeStage)\n"
+                + "features(audio:false)=\(String(format: "0x%llx", CarPlayInfo.features(audio: false)))\n"
+                + "features(audio:true)=\(String(format: "0x%llx", CarPlayInfo.features(audio: true)))\n"
+            AppLog.shared.append("调试开关：bit26=\(forced)，sessionFeatures=\(session)，forceRepair=\(repair)，编码覆盖=\(codecOverride)")
+            sendHTTP(status: "200 OK", contentType: "text/plain; charset=utf-8", body: Data(text.utf8), to: client.connection) { [weak self, weak client] in
+                guard let self, let client else { return }; self.close(client, reason: nil)
+            }
+            return
+        }
+        // 调试开关：AirPlay 服务通告完成后再等多少毫秒才回复 0x4301。
+        //   /startdelay          查看当前值
+        //   /startdelay?ms=2000  设定值（0 = 通告一完成就回，默认 2000）
+        // 改完需要在 App 里重新「启动 CarPlay」才生效。
+        if path == "/startdelay" {
+            let query = URLComponents(string: rawTarget)?.queryItems ?? []
+            if let raw = query.first(where: { $0.name == "ms" })?.value, let ms = Int(raw) {
+                UserDefaults.standard.set(max(0, min(ms, 15000)), forKey: "cw.startDelayMs")
+            }
+            let current = SameDeviceProbe.configuredStartDelayMs()
+            AppLog.shared.append("调试开关：startDelay=\(current) 毫秒")
+            sendHTTP(status: "200 OK", contentType: "text/plain; charset=utf-8", body: Data("startDelayMs=\(current)\n".utf8), to: client.connection) { [weak self, weak client] in
+                guard let self, let client else { return }; self.close(client, reason: nil)
+            }
+            return
+        }
+        // 调试开关汇总（改完需重新「启动 CarPlay」）：
+        //   /tune?delay=2000     回复 0x4301 前的等待毫秒
+        //   /tune?wifi=off|on    0x4301 里是否带 Wi-Fi 组（off = 不发）
+        //   /tune?randomid=1|0   每次启动是否换新配件标识
+        if path == "/tune" {
+            let query = URLComponents(string: rawTarget)?.queryItems ?? []
+            let defaults = UserDefaults.standard
+            for item in query {
+                switch item.name {
+                case "delay": if let ms = item.value.flatMap(Int.init) { defaults.set(max(0, min(ms, 15000)), forKey: "cw.startDelayMs") }
+                case "wifi": defaults.set(item.value == "off" || item.value == "0", forKey: "cw.noWiFiGroup")
+                case "randomid": defaults.set(item.value == "1" || item.value == "on", forKey: "cw.randomDeviceID")
+                case "addr": defaults.set(item.value == "loopback", forKey: "cw.loopbackAddress")
+                case "gate": defaults.set(item.value == "0" || item.value == "off", forKey: "cw.noAccessoryGate")
+                default: break
+                }
+            }
+            let text = "startDelayMs=\(SameDeviceProbe.configuredStartDelayMs())\n"
+                + "wifiGroup=\(defaults.bool(forKey: "cw.noWiFiGroup") ? "off" : "on")\n"
+                + "randomDeviceID=\(defaults.bool(forKey: "cw.randomDeviceID") ? 1 : 0)\n"
+                + "address=\(defaults.bool(forKey: "cw.loopbackAddress") ? "loopback" : "lan")\n"
+                + "accessoryGate=\(defaults.bool(forKey: "cw.noAccessoryGate") ? "off" : "on")\n"
+            AppLog.shared.append("调试开关：\(text.replacingOccurrences(of: "\n", with: " "))")
+            sendHTTP(status: "200 OK", contentType: "text/plain; charset=utf-8", body: Data(text.utf8), to: client.connection) { [weak self, weak client] in
+                guard let self, let client else { return }; self.close(client, reason: nil)
+            }
+            return
+        }
+        // 实时日志优先处理：不依赖 HLS / 视频管线状态，任何时刻都能看。
+        if path == "/log" || path == "/log.txt" {
+            sendHTTP(status: "200 OK", contentType: "text/plain; charset=utf-8", body: Data(AppLog.shared.text().utf8), to: client.connection) { [weak self, weak client] in
+                guard let self, let client else { return }; self.close(client, reason: nil)
+            }
+            return
+        }
+        if path == "/rtsp" || path == "/rtsp.txt" {
+            sendHTTP(status: "200 OK", contentType: "text/plain; charset=utf-8", body: Data(RTSPTrace.shared.snapshot().utf8), to: client.connection) { [weak self, weak client] in
+                guard let self, let client else { return }; self.close(client, reason: nil)
+            }
+            return
+        }
+        if path == "/viewers" {
+            // 一眼看清每个浏览器现在到底在干什么：有没有在收帧、是不是在推进画面、有没有卡住。
+            var lines = [String]()
+            let stamp = DateFormatter()
+            stamp.dateFormat = "HH:mm:ss"
+            for client in clients.values.sorted(by: { $0.browserOrder < $1.browserOrder }) {
+                let age = client.lastHeartbeatAt.map { String(format: "%.1f", Date().timeIntervalSince($0)) } ?? "-"
+                let still = client.presentedStillSince.map { String(format: "%.1f", Date().timeIntervalSince($0)) } ?? "-"
+                lines.append("\(client.peer) \(client.mode) \(client.webCodecs ? "WebCodecs" : "MSE")"
+                    + " 已开始=\(client.streamStarted) 已呈现帧=\(client.presentedFrames) 静止=\(still)s"
+                    + " 心跳=\(client.heartbeats) 距上次心跳=\(age)s 已推送=\(client.sentFrames) 待发=\(client.pendingBytes)B 跳帧=\(client.gaps)")
+            }
+            let body = (lines.isEmpty ? "暂无浏览器连接" : lines.joined(separator: "\n")) + "\n"
+            sendHTTP(status: "200 OK", contentType: "text/plain; charset=utf-8", body: Data(body.utf8), to: client.connection) { [weak self, weak client] in
+                guard let self, let client else { return }; self.close(client, reason: nil)
+            }
+            return
+        }
+        if path == "/log.html" || path == "/logs" {
+            sendHTTP(status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(AppLog.page.utf8), to: client.connection) { [weak self, weak client] in
+                guard let self, let client else { return }; self.close(client, reason: nil)
+            }
+            return
+        }
         if let hls {
             let resource = hls.resource(at: path)
             #if DEBUG
@@ -419,6 +549,8 @@ final class VideoOutputServer {
         case "ready":
             if !client.browserReady, let id = object["viewer"] as? String { client.viewerID = UUID(uuidString: id) }
             client.browserReady = true; client.waitingForIDR = true; client.streamStarted = false; client.skippingToIDR = false
+            client.reportedMessages = 0; client.presentedFrames = -1; client.presentedStillSince = nil
+            client.freezeLoggedAt = nil; client.lastHeartbeatAt = Date(); client.heartbeats = 0; client.sentFrames = 0
             let webCodecs = object["decoder"] as? String == "webcodecs"
             if webCodecs != client.webCodecs || !client.streamStarted {
                 onLog?(CWL("{1} 使用{2}解码", [String(describing: client.peer), String(describing: webCodecs ? CWL(" WebCodecs 低延迟") : CWL(" MSE 兼容"))]))
@@ -472,6 +604,36 @@ final class VideoOutputServer {
             client.display = display
             client.awaitingDisplay = false
             updatePrimaryDisplay(changed: client.id)
+        case "hb":
+            // 页面心跳：帧数、是否可见、就绪状态、播放位置、缓冲进度。只在异常时写日志，
+            // 但足以区分「数据没到浏览器」和「到了但页面没画出来」——画面冻住时必须知道是哪一种。
+            client.lastHeartbeatAt = Date(); client.heartbeats += 1
+            let frames = (object["frames"] as? NSNumber)?.intValue ?? -1
+            guard client.streamStarted, frames >= 0 else { break }
+            if frames != client.presentedFrames {
+                if let since = client.presentedStillSince, Date().timeIntervalSince(since) >= 4 {
+                    onLog?(CWL("{1} 画面已恢复（页面冻结 {2} 秒）", [String(describing: client.peer), String(Int(Date().timeIntervalSince(since)))]))
+                }
+                client.presentedFrames = frames; client.presentedStillSince = nil
+            } else if client.presentedStillSince == nil {
+                client.presentedStillSince = Date()
+            } else if let since = client.presentedStillSince, Date().timeIntervalSince(since) >= 4,
+                      client.freezeLoggedAt.map({ Date().timeIntervalSince($0) > 10 }) ?? true {
+                client.freezeLoggedAt = Date()
+                func number(_ key: String) -> String {
+                    guard let value = (object[key] as? NSNumber)?.doubleValue, value.isFinite else { return "-" }
+                    return String(format: "%.2f", value)
+                }
+                let hidden = object["hidden"] as? Bool == true
+                let paused = object["paused"] as? Bool == true
+                let updating = object["up"] as? Bool == true
+                let rs = (object["rs"] as? NSNumber)?.intValue ?? -1
+                let queued = (object["q"] as? NSNumber)?.intValue ?? -1
+                onLog?(CWL("⚠️ {1} 画面已 {2} 秒没有新帧（已呈现 {3}，已推送 {11}，就绪 {4}，暂停 {5}，隐藏 {6}，当前 {7}，缓冲 {8}，队列 {9}，追加中 {10}）",
+                    [String(describing: client.peer), String(Int(Date().timeIntervalSince(since))), String(frames),
+                     String(rs), String(describing: paused), String(describing: hidden), number("ct"), number("be"),
+                     String(queued), String(describing: updating), String(client.sentFrames)]))
+            }
         case "struggling":
             guard client.id == primaryBrowser else { break }
             let reason = (object["reason"] as? String).map { String($0.prefix(40)) } ?? CWL("卡顿")
@@ -622,6 +784,7 @@ final class VideoOutputServer {
                 var packet = Data([keyframe ? BrowserPacket.keyframe.rawValue : BrowserPacket.delta.rawValue])
                 Self.appendTimestamp(frame.arrivalUs, to: &packet)
                 packet.append(sample)
+                client.sentFrames += 1
                 sendWebSocket(packet, opcode: 2, to: client)
                 return
             }
@@ -633,6 +796,7 @@ final class VideoOutputServer {
             var packet = Data([kind.rawValue])
             if client.usesAudioClock { Self.appendTimestamp(frame.arrivalUs, to: &packet) }
             packet.append(fragment)
+            client.sentFrames += 1
             sendWebSocket(packet, opcode: 2, to: client)
         case .request:
             break
