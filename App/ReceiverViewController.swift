@@ -867,6 +867,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard self.running, self.modeControl.selectedSegmentIndex == 1,
                   self.controlWaitRetries < 2,
                   UIApplication.shared.applicationState == .active else {
+                if self.controlWaitRetries >= 2 {
+                    self.log(CWL("三种接收端身份都试过了（配件标识 → pi/pk → 名称与端口），iOS 仍未拨号。"
+                        + "这份「上一次会话」的记忆只能由 iOS 自己清：请在「设置」里关一次 Wi-Fi 再启动，仍不行再重启 iPhone。"))
+                }
                 self.stop()
                 self.statusLabel.text = message
                 return
@@ -879,12 +883,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self.stop()
             // 必须在 stop() 之后置位：stop() 会把所有「这一轮」的临时标记清干净。
             self.retryRestart = true
-            self.statusLabel.text = CWL("iOS 未发起控制连接，正在换配件标识自动重试 {1}/2…",
+            self.statusLabel.text = CWL("iOS 未发起控制连接，正在换一套新身份自动重试 {1}/2…",
                 [String(describing: self.controlWaitRetries)])
-            self.log(CWL("iOS 未发起控制连接，自动重来第 {1}/2 轮（换新配件标识 + 换 Wi-Fi 组策略{2}，2.5 秒后重启）",
+            self.log(CWL("iOS 未发起控制连接，自动重来第 {1}/2 轮（换新配件标识 + 换名称与端口 + 换 Wi-Fi 组策略{2}，1.5 秒后重启）",
                 [String(describing: self.controlWaitRetries),
-                 self.controlWaitRetries >= 2 ? CWL(" + 换 AirPlay 接收端身份") : ""]))
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                 self.controlWaitRetries >= 2 ? CWL(" + 换 AirPlay 接收端身份 pi/pk") : ""]))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 guard let self, !self.running else { return }
                 self.toggleReceiver()
             }
@@ -1748,6 +1752,20 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                                       codec: config.videoCodec, iconWidthMM: config.widthPhysicalMM)
             updateVideoAspect()
             guard saveSettings(config) else { return }
+            // 重试轮：把「iOS 可能用来认出这台接收端」的东西全换掉。
+            //
+            // 21:15 / 21:16 两轮的实测结论：配件标识换了、pi/pk 换了，iOS 依旧零拨号；
+            // 而 21:23 什么都没改、只在「设置」里关了一次 Wi-Fi 就立刻 pair-setup 连上。
+            // 也就是 iOS 记住的是「这个网络里这台接收端的上一次会话」，而关 Wi-Fi 只是让它把这份记忆作废。
+            // 唯一没换过的轴是对外名称（iAP2 识别名 + _airplay / _tds-carkit 的实例名）和 RTSP 端口，
+            // 这一版把它们一起换：让 iOS 把这一轮当成一台从没见过的新接收端。
+            // 必须放在 saveSettings 之后 —— 否则 "CarWithin 2" 会被写进 receiverName，污染用户的设置。
+            if rotatingDeviceID {
+                config.name = Self.retryAccessoryName(config.name, round: controlWaitRetries)
+                config.port = Self.retryControlPort(round: controlWaitRetries)
+                log(CWL("本轮对外名称改为「{1}」（iAP2 识别名 + Bonjour 实例名同步），RTSP 端口改为 {2}",
+                    [String(describing: config.name), String(describing: config.port)]))
+            }
             sessionHasVehicleButton = CarPlayInfo.vehicleButtonSize(in: config) != nil
             // Activate while foregrounded, before the virtual CarPlay route is selected.
             // Waiting until willResignActive can fail to acquire an audio session on CarAudio.
@@ -1925,6 +1943,19 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         prepareExternalOutput(configuration: config)
         receiver.start(configuration: config, identity: identity)
+    }
+    /// 重试轮用的对外名称：iAP2 识别名、_airplay 与 _tds-carkit 的实例名共用这一个串，
+    /// 必须整串一起换（只换其中一处会让 iOS 对不上号）。Bonjour 实例名上限 63 字节，超长从尾部截基础名。
+    private static func retryAccessoryName(_ base: String, round: Int) -> String {
+        let suffix = " (\(max(round, 1) + 1))"
+        var trimmed = base.isEmpty ? "CarWithin" : base
+        while trimmed.utf8.count + suffix.utf8.count > 63, !trimmed.isEmpty { trimmed.removeLast() }
+        return trimmed + suffix
+    }
+    /// 重试轮换一个 RTSP 端口：0x4301 是明说端口的，换掉它就能排除
+    /// 「iOS 按 IP:端口 缓存了上一轮不可用」这一种可能。
+    private static func retryControlPort(round: Int) -> UInt16 {
+        UInt16(7000 + max(1, min(round, 8)))
     }
     private var localCarPlayAddress: String? {
         outputMode.usesInstrumentWiFi ? ReceiverConfiguration.wifiIPv4Address() : browserAddress

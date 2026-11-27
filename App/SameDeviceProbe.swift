@@ -41,6 +41,10 @@ final class SameDeviceProbe {
     /// 0x4301 已被 iOS 接受，但一直没有控制连接。说明这一轮注定失败。
     /// 拆整轮会话是界面的职责（探针只能停自己），所以这里只上报，不自行 finish。
     var onControlWaitTimedOut: ((String) -> Void)?
+    /// 一次会话最多等多久控制连接。
+    /// 成功样本里 iOS 都在 0-1 秒内发起连接，所以等 8 秒就足够判断这一轮废了；
+    /// 短一点的意义是：整条「换身份重来」的阶梯能在半分钟内走完，用户不用干等一分钟。
+    var controlWait: TimeInterval = 8
     /// 第一次 0x4301 是否带 Wi-Fi 组；后面两次补发依次取反、再回到第一次的取值。
     /// 本机与 iPhone 本来就在同一网络，带组只是让 iOS 再「加入」一次，
     /// 里面写死的 WPA2 / 信道很可能与实际 AP 不符 —— 这是唯一可能让 iOS 静默放弃的字段。
@@ -68,16 +72,16 @@ final class SameDeviceProbe {
                 guard let self, self.active, self.generation == run, !self.requested else { return }
                 self.finish(CWL("会话启动超时（链路={1}，认证={2}，识别={3}）", [String(describing: self.linked), String(describing: self.authenticated), String(describing: self.identified)]))
             }
-            // 成功的会话里 iOS 都在 0-1 秒内发起控制连接：18 秒还没有 TCP 就说明这一轮废了，
+            // 成功的会话里 iOS 都在 0-1 秒内发起控制连接：controlWait 秒还没有 TCP 就说明这一轮废了，
             // 早一点交给界面换参数重来，比空等 45 秒有用。
-            let controlWait: TimeInterval = 18
+            let controlWait = self.controlWait
             DispatchQueue.main.asyncAfter(deadline: .now() + controlWait) { [weak self] in
                 guard let self, self.active, self.generation == run, self.expectsLocalControl, !self.controlConnected else { return }
-                // 18:06 / 20:45 两次日志：同一组 SSID / 密码 / 信道 / 加密类型，重启前一次控制连接都没有，
-                // 重启手机后同一秒就连上。所以这不是凭据问题，而是 iOS 侧的会话状态卡住。
-                // 旧文案「请检查 Wi-Fi 名称和密码」把人引到错误方向，且这一轮会话已经废了，
-                // 改由界面决定要不要自动拆掉重来一轮。
-                let text = CWL("iOS 未发起 CarPlay 控制连接（已等 {1} 秒）：不是 Wi-Fi 名称或密码的问题。请在「设置」里关闭再打开 Wi-Fi 后重试，仍不行再重启 iPhone。",
+                // 18:06 / 20:45 / 21:15 三次日志都是同一个结论：本机地址全程在线、Wi-Fi 组发与不发都一样，
+                // iOS 连网卡都没碰过，却就是不拨号；关一次 Wi-Fi 或重启手机立刻就好。所以这不是凭据问题，
+                // 而是 iOS 侧记住了「和这台接收端的上一次会话」。旧文案「请检查 Wi-Fi 名称和密码」把人
+                // 引到错误方向，这里只报事实，重来的方式交给界面（换身份按阶梯自动走）。
+                let text = CWL("iOS 未发起 CarPlay 控制连接（已等 {1} 秒）：不是 Wi-Fi 名称或密码的问题，本机地址全程在线。",
                     [String(describing: Int(controlWait))])
                 if let onControlWaitTimedOut = self.onControlWaitTimedOut {
                     self.onLog?(text)
@@ -107,9 +111,10 @@ final class SameDeviceProbe {
         // 调试开关：改用 127.0.0.1 告知地址，绕开「本机经 AP 回连自身」的限制。
         let useLoopback = UserDefaults.standard.bool(forKey: "cw.loopbackAddress")
         let address = useLoopback ? "127.0.0.1" : configuration.address
-        onLog?(CWL("0x4301 内容：地址 {1}:{2}，设备 {3}，Wi-Fi 组 {4}，SSID「{5}」（{6} 字符），密码 {7} 字符，信道 {8}",
+        onLog?(CWL("0x4301 内容：地址 {1}:{2}，设备 {3}，名称「{4}」，Wi-Fi 组 {5}，SSID「{6}」（{7} 字符），密码 {8} 字符，信道 {9}",
             [String(describing: address), String(describing: configuration.port),
-             String(describing: configuration.deviceID), String(describing: omitWiFi ? CWL("不发") : CWL("发送")),
+             String(describing: configuration.deviceID), String(describing: configuration.name),
+             String(describing: omitWiFi ? CWL("不发") : CWL("发送")),
              String(describing: configuration.ssid), String(configuration.ssid.utf8.count),
              String(configuration.password.utf8.count), String(describing: configuration.wifiChannel)]))
         try send(AccessoryMessages.startSession(address: address, port: configuration.port,
@@ -251,7 +256,7 @@ final class SameDeviceProbe {
             // 只补发一次，而且换一种 Wi-Fi 组策略：成功的会话里 iOS 都在 0-1 秒内就连，
             // 重复发同样的 0x4301 不会改变 iOS 的决定，反而可能让它的状态机重新开始计时。
             // 哪一次生效，日志里的「Wi-Fi 组 发送 / 不发」能直接看出来。
-            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
                 guard let self, self.active, self.generation == run, !self.controlConnected else { return }
                 do { try self.requestSession(configuration, includeWiFi: !self.firstSendIncludesWiFi) }
                 catch { self.finish(CWL("会话重试失败：{1}", [String(describing: error)])) }
@@ -259,12 +264,13 @@ final class SameDeviceProbe {
             // 决定性诊断：iOS 只在「准备加入某个 Wi-Fi」时才会动网卡。等连接期间采样本机地址，
             // 地址消失/变化 ⇒ iOS 正在重新关联 Wi-Fi（问题在入网参数）；始终不变 ⇒ iOS 连网卡都没碰，
             // 拒绝发生在 CarPlay 会话管理层，与 SSID/信道/密码无关。
-            for delay in [3.0, 12.0] {
+            let lateSample = max(4.0, self.controlWait - 1.5)
+            for delay in [3.0, lateSample] {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                     guard let self, self.active, self.generation == run, !self.controlConnected else { return }
                     let addresses = ReceiverConfiguration.localIPv4Addresses()
                     self.onLog?(CWL("已等 {1} 秒仍无控制连接：本机地址 {2}（无变化即说明 iOS 未改动 Wi-Fi）",
-                        [String(Int(delay)), addresses.isEmpty ? CWL("（已无地址）") : addresses.joined(separator: "、")]))
+                        [String(format: "%.1f", delay), addresses.isEmpty ? CWL("（已无地址）") : addresses.joined(separator: "、")]))
                 }
             }
         }

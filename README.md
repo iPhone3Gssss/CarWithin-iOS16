@@ -1,9 +1,9 @@
-# CarWithin · iPhone 13 Pro / iOS 16.6.1 兼容分支（v17 / build 30）
+# CarWithin · iPhone 13 Pro / iOS 16.6.1 兼容分支（v17 / build 34）
 
 本文只回答三件事：**原版 1.0.5 在 iPhone 13 Pro + iOS 16.6.1 上为什么连不上**、**为了让它在 iOS 16.6.1 上真正跑通改了哪些地方**、**改完之后整套链路是怎么工作的**。
 
 - 基线：上游 [`xmz28/CarWithin`](https://github.com/xmz28/CarWithin) 的 tag **`v1.0.5`（build 17）**，已核验与该版本源码逐字节一致
-- 分支版本：`CFBundleShortVersionString = 1.0.5`、`CFBundleVersion = 30`（记作 v17 / build 30），未签名，TrollStore 安装
+- 分支版本：`CFBundleShortVersionString = 1.0.5`、`CFBundleVersion = 34`（记作 v17 / build 34），未签名，TrollStore 安装
 - 实测环境：iPhone 13 Pro / iOS 16.6.1 / TrollStore 未签名 / Wi-Fi 伴音 / 浏览器接收端（Safari，HTTP 与 HTTPS 均测）
 - 产品功能（各类仪表、CarLife、BMS 等）不在本文范围，见未改动的 `README.zh-CN.md` / `README.en.md`
 - 本仓库**不含**：官方 IPA、`App/BundledIdentity/` 三个身份文件（含私钥）、构建产物、运行日志
@@ -119,7 +119,27 @@ guard let idData = sub[1], let id = String(data: idData, encoding: .utf8),
 | 9 | 诊断支撑 | 新增 `App/AppLog.swift`、`App/RTSPTrace.swift`、`App/MainThreadWatchdog.swift`、`App/NetworkSelfTest.swift` | 进程内日志环形缓冲（免 USB 抓 NSLog）、RTSP 报文留痕、主线程卡死告警（否则日志「突然静止」会被误判成 iPhone 停发）、本机经 AP 回连自身（hairpin）自检 |
 | 10 | 编码一致性 | `App/CarPlayInfo.swift` | 编码降级改**运行时覆盖**（`effectiveCodec` / `omitHEVCInfo` / `codecDegradeStage`），让降级真正改变 `/info`（原来改的是重试配置副本，`NativeReceiver` 按值捕获后看不到，等于白降级） |
 | 11 | 会话功能位 | `App/CarPlayMediaSession.swift` | `enabledFeatures` 默认取「iPhone 提议 ∩ {`viewAreas`, 必要时 `hevc`}」，与 `/info` 严格一致；不再读取被旧版本写坏的持久化开关 `cw.limitedFeatures`；保留 `/features?session=full` 做 A/B 对照 |
-| 12 | 构建与版本 | `App/Info.plist`、`App/ReceiverConfiguration.swift`、新增 `build.sh` / `pack.sh` | `CFBundleVersion` 17→30；打开文件共享便于导出日志；`deviceID` 改为可变并抽出 `freshDeviceID()`；两个脚本用 `-target`（非 `-scheme`）、关签名、图标由 `assets/` 注入，产出 TrollStore 可装的未签名 IPA |
+| 12 | 构建与版本 | `App/Info.plist`、`App/ReceiverConfiguration.swift`、新增 `build.sh` / `pack.sh` | `CFBundleVersion` 17→34；打开文件共享便于导出日志；`deviceID` 改为可变并抽出 `freshDeviceID()`；两个脚本用 `-target`（非 `-scheme`）、关签名、图标由 `assets/` 注入，产出 TrollStore 可装的未签名 IPA |
+| 13 | 「`0x4301` 被接受、iOS 却不拨号」 | `App/SameDeviceProbe.swift`、`App/ReceiverViewController.swift` | 控制连接等待从 45 秒压到 **8 秒**，超时后按阶梯自动重来（最多 2 轮，间隔 1.5 秒）：第 1 轮换配件标识 + 换 Wi-Fi 组策略 + **换对外名称与 RTSP 端口**，第 2 轮再换 AirPlay 身份 `pi`/`pk`。对外名称同一时刻同步用于 iAP2 识别名、`_airplay` 与 `_tds-carkit` 的 Bonjour 实例名，目的是让 iOS 不再命中「这台接收端上一次会话」的缓存 |
+
+### 为什么会有第 13 条：一个只在特定状态下才出现的「iOS 不拨号」
+
+真实日志（同一部手机、同一网络、同一组 SSID/密码/信道/地址）反复出现两种结果：
+
+| 时间 | 现象 | 之后怎么好的 |
+|---|---|---|
+| 18:06 | iAP2 全过，`0x4301` 已发送，零 TCP 控制连接 | 什么都没改，重启 iPhone |
+| 20:45 / 21:01（build 31 / 32） | 同上，换配件标识也无效 | 重装 / 重启 |
+| 21:15 / 21:16（build 33） | 同上，第 1 轮换标识、第 2 轮连 `pi`/`pk` 都换过，仍然零 TCP | 在「设置」里**关一次 Wi-Fi**，21:23 立刻 pair-setup 成功 |
+| 21:23（关 Wi-Fi 后） | `0x4301` 与 TCP 在**同一秒**完成，全程 1 秒内 | — |
+
+判定依据（日志里可直接读）：
+
+1. 等待期间两次采样本机地址（3 秒、6.5 秒），地址始终是 `192.168.10.2`、`10.24.6.192`，**没有变化**——iOS 连网卡都没碰过，说明它压根没尝试「加入这个 Wi-Fi」，因此与 SSID / 密码 / 信道 / 加密类型无关（旧文案「请检查 Wi-Fi 名称和密码」是误导，已改掉）。
+2. 本机 hairpin 自检（经 AP 回连自己）成功，证明 7000 端口对 iPhone 是可达的。
+3. `0x4301` 里的地址、端口、`deviceID` 与 iAP2 识别、`_airplay` TXT 完全自洽。
+
+结论：卡住的是 iOS 侧的**会话记忆**（「这个网络里这台接收端上一次的会话」），它只在 iOS 自己重新关联 Wi-Fi 或重启时才作废。配件侧能做的只有一件事：**让 iOS 认不出这是「上一台」接收端**——于是有了「换标识 → 换 `pi`/`pk` → 换名称与端口」这条阶梯，把用户手工关 Wi-Fi 的动作自动化掉。
 
 ---
 
@@ -269,12 +289,14 @@ sudo xcode-select -s /Applications/Xcode.app
 - 声音、触控（手机端与浏览器端）正常；`/feedback` 严格 2 秒一次
 - 关键帧请求 88–107 ms 返回；无 `TEARDOWN`；无发送积压
 - 冻屏可自愈（浏览器端就地恢复 / 重建 / 自动刷新），手机日志留痕
+- 但「启动时 iOS 不拨号」仍会偶发（见第七节第 1 条）：同一部手机、同一组参数，关一次 Wi-Fi 前后结果完全不同；build 34 起由自动阶梯尝试自愈
 
 ## 七、遗留问题（未修）
 
-1. `SceneDelegate.willConnectTo` 被多次调用，会产生多个界面实例（日志里「界面实例 1/2/3/4」）。启动日志已做到只打一次，重复注册通知/定时器的根因未除，目前无功能影响。
-2. H.265 启动时 iPhone 约晚 5 秒才发 `/info`，期间 `setNightMode` 收 408，启动慢 5 秒。
-3. 音频流 100（Opus 24000/1ch）会被反复 `SETUP`/`TEARDOWN`，伴随 `Session activation failed`、`后台保持恢复失败（音频路由变化）`、`modesChanged` 成串上报——疑似本机音频路由抢占，与画面无关。
+1. **偶发「iOS 不拨号」仍需手工关一次 Wi-Fi**（21:15 / 21:16 日志）。build 34 把「换标识 / 换 `pi`/`pk` / 换名称与端口」做成自动阶梯（每次启动最多 2 轮，每轮 8 秒），目标是把这个手工动作省掉；若第 2/3 轮能自己连上，日志里会看到「本轮对外名称改为「CarWithin (2)」…」紧跟「收到控制连接」。若三轮都失败，说明只能由 iOS 自己清，仍需关一次 Wi-Fi 或重启 iPhone。
+2. `SceneDelegate.willConnectTo` 被多次调用，会产生多个界面实例（日志里「界面实例 1/2/3/4」）。启动日志已做到只打一次，重复注册通知/定时器的根因未除，目前无功能影响。
+3. H.265 启动时 iPhone 约晚 5 秒才发 `/info`，期间 `setNightMode` 收 408，启动慢 5 秒。
+4. 音频流 100（Opus 24000/1ch）会被反复 `SETUP`/`TEARDOWN`，伴随 `Session activation failed`、`后台保持恢复失败（音频路由变化）`、`modesChanged` 成串上报——疑似本机音频路由抢占，与画面无关。
 
 ## 八、许可
 
