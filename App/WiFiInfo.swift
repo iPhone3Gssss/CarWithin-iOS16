@@ -59,10 +59,51 @@ enum WiFiInfo {
         defaults.synchronize()
     }
 
+    // MARK: - 授权自检
+
+    /// 把「本进程到底拿到了哪些授权」写进日志。
+    ///
+    /// 三条来源全都依赖签名里的授权项：`com.apple.developer.networking.wifi-info`（前两条公开接口）
+    /// 和 `com.apple.wifi.manager-access`（私有 MobileWiFi）。TrollStore 装机时会沿用二进制里
+    /// 已有的授权（它用 `SecCodeCopySigningInformation` 读，见 TrollStore 的 RootHelper），
+    /// 所以打包时用 `codesign --entitlements` 打进去的这两条正常情况下会带过来。
+    /// 万一没带过来，这里会直接写「无」，不用再靠猜。
+    ///
+    /// `SecTask*` 在 iOS SDK 里没有公开头文件，只能 dlsym 现取；取不到就把这条自检降级成一句话。
+    static func entitlementReport() -> String {
+        typealias CreateTaskFn = @convention(c) (CFAllocator?) -> UnsafeMutableRawPointer?
+        typealias CopyValueFn = @convention(c) (UnsafeMutableRawPointer?, CFString, UnsafeMutableRawPointer?) -> CFTypeRef?
+
+        let security = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW)
+        guard let security,
+              let createPointer = dlsym(security, "SecTaskCreateFromSelf"),
+              let copyPointer = dlsym(security, "SecTaskCopyValueForEntitlement") else {
+            return CWL("授权自检：系统没有导出 SecTask 接口，跳过")
+        }
+        let create = unsafeBitCast(createPointer, to: CreateTaskFn.self)
+        let copyValue = unsafeBitCast(copyPointer, to: CopyValueFn.self)
+        guard let task = create(kCFAllocatorDefault) else { return CWL("授权自检：读不到自身签名") }
+
+        var parts: [String] = []
+        for key in ["com.apple.developer.networking.wifi-info", "com.apple.wifi.manager-access"] {
+            let value = copyValue(task, key as CFString, nil)
+            let granted: Bool
+            if let number = value as? NSNumber {
+                granted = number.boolValue
+            } else {
+                granted = value != nil
+            }
+            let short = key.replacingOccurrences(of: "com.apple.developer.networking.", with: "")
+                .replacingOccurrences(of: "com.apple.", with: "")
+            parts.append("\(short)=\(granted ? CWL("有") : CWL("无"))")
+        }
+        return CWL("授权自检：{1}", [parts.joined(separator: CWL("，"))])
+    }
+
     // MARK: - 同步来源（放到后台队列调用）
 
     static func current(interface: String = "en0") -> Result {
-        var notes: [String] = []
+        var notes: [String] = [entitlementReport()]
         var ssid: String?
         var bssid: String?
         var channel: UInt8?
@@ -84,15 +125,17 @@ enum WiFiInfo {
             markAttempt(true)
             let result = PrivateWiFi.snapshot(interface: interface)
             markAttempt(false)
-            if let result {
+            if let snapshot = result.snapshot {
                 notes.append(CWL("私有 MobileWiFi：成功，名称「{1}」，信道 {2}，{3}",
-                    [String(describing: result.ssid), result.channel.map { String($0) } ?? CWL("未知"),
-                     String(describing: result.isOpen == true ? CWL("开放网络") : result.isOpen == false ? CWL("加密网络") : CWL("加密未知"))]))
-                if ssid == nil || ssid != result.ssid { ssid = result.ssid; bssid = result.bssid ?? bssid; source = result.source }
-                channel = result.channel
-                isOpen = result.isOpen ?? isOpen
+                    [String(describing: snapshot.ssid), snapshot.channel.map { String($0) } ?? CWL("未知"),
+                     String(describing: snapshot.isOpen == true ? CWL("开放网络") : snapshot.isOpen == false ? CWL("加密网络") : CWL("加密未知"))]))
+                if ssid == nil || ssid != snapshot.ssid {
+                    ssid = snapshot.ssid; bssid = snapshot.bssid ?? bssid; source = snapshot.source
+                }
+                channel = snapshot.channel
+                isOpen = snapshot.isOpen ?? isOpen
             } else {
-                notes.append(CWL("私有 MobileWiFi：可加载但没有返回网络信息（可能缺少 com.apple.wifi.manager 权限）"))
+                notes.append(CWL("私有 MobileWiFi：没有拿到网络信息 —— {1}", [result.note]))
             }
         } else {
             notes.append(CWL("私有 MobileWiFi：本机没有这个私有框架或符号，跳过"))
@@ -119,7 +162,8 @@ enum WiFiInfo {
     /// `securityType` 是公开的加密方式来源；信道拿不到。
     static func fetchWithHotspotAPI(completion: @escaping (Snapshot?) -> Void) {
         NEHotspotNetwork.fetchCurrent { network in
-            guard let network else { completion(nil); return }
+            // 授权不够时 iOS 会给一个 ssid 为空的对象，不能拿它去填名称。
+            guard let network, !network.ssid.isEmpty else { completion(nil); return }
             let isOpen: Bool?
             switch network.securityType {
             case .open: isOpen = true
@@ -150,7 +194,11 @@ enum WiFiInfo {
 /// 所有对象都只借用不释放（takeUnretainedValue）：一次读取泄漏几个对象远比过度释放安全，
 /// 而这条路径一次会话最多走一两次。
 private enum PrivateWiFi {
-    private typealias ClientCreateFn = @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?
+    // WiFiManagerClientCreate 是**两个**参数：`(CFAllocatorRef, WiFiManagerClientType)`。
+    // build 35 只声明了一个参数，第二个寄存器里是随机值，函数拿不到合法 type 就返回 NULL ——
+    // 日志里那句「可加载但没有返回网络信息」多半就是这么来的，不是授权问题。
+    private typealias ClientCreateFn = @convention(c) (CFAllocator?, Int32) -> UnsafeMutableRawPointer?
+    private typealias CopyDevicesFn = @convention(c) (UnsafeMutableRawPointer?) -> CFArray?
     private typealias GetDeviceFn = @convention(c) (UnsafeMutableRawPointer?, CFString) -> UnsafeMutableRawPointer?
     private typealias CopyNetworkFn = @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?
     private typealias GetStringFn = @convention(c) (UnsafeMutableRawPointer?) -> CFString?
@@ -170,27 +218,53 @@ private enum PrivateWiFi {
         handle != nil && symbol("WiFiManagerClientCreate", as: ClientCreateFn.self) != nil
     }
 
-    /// 返回 nil 表示这条路拿不到东西（不是崩溃）。
-    static func snapshot(interface: String) -> WiFiInfo.Snapshot? {
-        guard let create = symbol("WiFiManagerClientCreate", as: ClientCreateFn.self) else { return nil }
-        // 参数 1 = 客户端类型，历史实现都用 1。
-        guard let client = create(nil) else { return nil }
+    /// 返回 nil + 一句原因：nil 只表示这条路拿不到东西，绝不是崩溃。
+    static func snapshot(interface: String) -> (snapshot: WiFiInfo.Snapshot?, note: String) {
+        guard let create = symbol("WiFiManagerClientCreate", as: ClientCreateFn.self) else {
+            return (nil, CWL("没有 WiFiManagerClientCreate 符号"))
+        }
+        // 第二个参数是 client type：历史实现（WiFiPicker、SBWiFiManager）都用 0，个别版本用 1。
+        var client: UnsafeMutableRawPointer?
+        for type in [Int32(0), Int32(1)] {
+            client = create(kCFAllocatorDefault, type)
+            if client != nil { break }
+        }
+        guard let client else {
+            return (nil, CWL("WiFiManagerClientCreate 返回空（缺少 com.apple.wifi.manager-access 授权）"))
+        }
+
+        // 取设备：先按接口名要 en0，再退回「设备列表里的第一个」。
+        var device: UnsafeMutableRawPointer?
+        if let getDevice = symbol("WiFiManagerClientGetDevice", as: GetDeviceFn.self) {
+            device = getDevice(client, interface as CFString)
+        }
+        if device == nil, let copyDevices = symbol("WiFiManagerClientCopyDevices", as: CopyDevicesFn.self),
+           let devices = copyDevices(client), CFArrayGetCount(devices) > 0 {
+            device = unsafeBitCast(CFArrayGetValueAtIndex(devices, 0), to: UnsafeMutableRawPointer?.self)
+        }
+        guard let device else {
+            return (nil, CWL("没有取到 Wi-Fi 设备（设备列表为空，Wi-Fi 可能是关的）"))
+        }
 
         var network: UnsafeMutableRawPointer?
-        if let getDevice = symbol("WiFiManagerClientGetDevice", as: GetDeviceFn.self),
-           let device = getDevice(client, interface as CFString),
-           let copy = symbol("WiFiDeviceClientCopyCurrentNetwork", as: CopyNetworkFn.self) {
+        if let copy = symbol("WiFiDeviceClientCopyCurrentNetwork", as: CopyNetworkFn.self) {
             network = copy(device)
         }
         if network == nil, let copy = symbol("WiFiManagerClientCopyCurrentNetwork", as: CopyNetworkFn.self) {
             network = copy(client)
         }
-        guard let network else { return nil }
+        guard let network else {
+            return (nil, CWL("设备当前没有处于连接状态（CopyCurrentNetwork 返回空）"))
+        }
 
         guard let getSSID = symbol("WiFiNetworkGetSSID", as: GetStringFn.self),
-              let rawSSID = getSSID(network) else { return nil }
+              let rawSSID = getSSID(network) else {
+            return (nil, CWL("取到网络对象但读不出名称（WiFiNetworkGetSSID 无符号或返回空）"))
+        }
         let ssid = rawSSID as String
-        guard !ssid.isEmpty else { return nil }
+        guard !ssid.isEmpty else {
+            return (nil, CWL("名称是空串（iOS 16 起部分接口会对未授权进程抹掉 SSID）"))
+        }
 
         var bssid: String?
         if let getBSSID = symbol("WiFiNetworkGetBSSID", as: GetStringFn.self), let raw = getBSSID(network) {
@@ -221,8 +295,8 @@ private enum PrivateWiFi {
             isOpen = !requiresPassword(network)
         }
 
-        return WiFiInfo.Snapshot(ssid: ssid, bssid: bssid, channel: channel, isOpen: isOpen,
-                                 source: "MobileWiFi(私有)")
+        return (WiFiInfo.Snapshot(ssid: ssid, bssid: bssid, channel: channel, isOpen: isOpen,
+                                  source: "MobileWiFi(私有)"), "")
     }
 
     /// 直接按 ivar 偏移读 int，不走 KVC —— KVC 遇到不存在的 key 会抛 ObjC 异常，那条路不能用在探测代码里。

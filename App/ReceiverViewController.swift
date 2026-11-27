@@ -1530,6 +1530,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             networkSummary.text = CWL("让两台设备连接同一个 Wi-Fi。")
         }
     }
+    private static func describe(_ status: CLAuthorizationStatus) -> String {
+        switch status {
+        case .notDetermined: return CWL("尚未询问")
+        case .restricted: return CWL("被家长控制限制")
+        case .denied: return CWL("已拒绝（自动读取会失败，可在 设置 → 隐私 → 定位服务 里放开）")
+        case .authorizedAlways: return CWL("始终允许")
+        case .authorizedWhenInUse: return CWL("使用 App 期间允许")
+        @unknown default: return CWL("未知状态")
+        }
+    }
     @objc private func detectNetwork() { refreshCurrentNetwork(requestPermission: true, force: true) }
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         guard awaitingNetworkPermission, manager.authorizationStatus != .notDetermined else { return }
@@ -1569,6 +1579,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 公开接口那条路：需要 wifi-info 授权 + 定位授权，能给名称和加密方式（拿不到信道）。
     private func detectWithHotspotAPI(requestPermission: Bool, previousSSID: String?, form: UUID?, force: Bool) {
         let authorization = locationManager.authorizationStatus
+        // 定位授权状态对 `NEHotspotNetwork.fetchCurrent` 是硬条件，写进日志免得下次还要猜。
+        log(CWL("Wi-Fi 探测：定位授权 {1}", [Self.describe(authorization)]))
         if authorization == .notDetermined, requestPermission {
             awaitingNetworkPermission = true; locationManager.requestWhenInUseAuthorization(); return
         }
@@ -1588,7 +1600,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 guard let snapshot else {
                     self.log(CWL("Wi-Fi 探测：NEHotspotNetwork 也没有数据（需要 com.apple.developer.networking.wifi-info 授权 + 定位授权）"))
                     if requestPermission {
-                        self.passwordStatus.text = CWL("无法读取 Wi-Fi 名称，请手动填写。")
+                        self.passwordStatus.text = CWL("无法读取 Wi-Fi 名称，请手动填写（日志里有授权自检结果）。")
                         self.reloadVisibleSettings()
                     }
                     return

@@ -1,9 +1,9 @@
-# CarWithin · iPhone 13 Pro / iOS 16.6.1 兼容分支（v17 / build 35）
+# CarWithin · iPhone 13 Pro / iOS 16.6.1 兼容分支（v17 / build 36）
 
 本文只回答三件事：**原版 1.0.5 在 iPhone 13 Pro + iOS 16.6.1 上为什么连不上**、**为了让它在 iOS 16.6.1 上真正跑通改了哪些地方**、**改完之后整套链路是怎么工作的**。
 
 - 基线：上游 [`xmz28/CarWithin`](https://github.com/xmz28/CarWithin) 的 tag **`v1.0.5`（build 17）**，已核验与该版本源码逐字节一致
-- 分支版本：`CFBundleShortVersionString = 1.0.5`、`CFBundleVersion = 35`（记作 v17 / build 35），未签名，TrollStore 安装
+- 分支版本：`CFBundleShortVersionString = 1.0.5`、`CFBundleVersion = 36`（记作 v17 / build 36），只做 ad-hoc 预签（用于携带 Wi-Fi 授权），TrollStore 安装
 - 实测环境：iPhone 13 Pro / iOS 16.6.1 / TrollStore 未签名 / Wi-Fi 伴音 / 浏览器接收端（Safari，HTTP 与 HTTPS 均测）
 - 产品功能（各类仪表、CarLife、BMS 等）不在本文范围，见未改动的 `README.zh-CN.md` / `README.en.md`
 - 本仓库**不含**：官方 IPA、`App/BundledIdentity/` 三个身份文件（含私钥）、构建产物、运行日志
@@ -119,7 +119,7 @@ guard let idData = sub[1], let id = String(data: idData, encoding: .utf8),
 | 9 | 诊断支撑 | 新增 `App/AppLog.swift`、`App/RTSPTrace.swift`、`App/MainThreadWatchdog.swift`、`App/NetworkSelfTest.swift` | 进程内日志环形缓冲（免 USB 抓 NSLog）、RTSP 报文留痕、主线程卡死告警（否则日志「突然静止」会被误判成 iPhone 停发）、本机经 AP 回连自身（hairpin）自检 |
 | 10 | 编码一致性 | `App/CarPlayInfo.swift` | 编码降级改**运行时覆盖**（`effectiveCodec` / `omitHEVCInfo` / `codecDegradeStage`），让降级真正改变 `/info`（原来改的是重试配置副本，`NativeReceiver` 按值捕获后看不到，等于白降级） |
 | 11 | 会话功能位 | `App/CarPlayMediaSession.swift` | `enabledFeatures` 默认取「iPhone 提议 ∩ {`viewAreas`, 必要时 `hevc`}」，与 `/info` 严格一致；不再读取被旧版本写坏的持久化开关 `cw.limitedFeatures`；保留 `/features?session=full` 做 A/B 对照 |
-| 12 | 构建与版本 | `App/Info.plist`、`App/ReceiverConfiguration.swift`、新增 `build.sh` / `pack.sh` | `CFBundleVersion` 17→35（本分支逐版递增）；打开文件共享便于导出日志；`deviceID` 改为可变并抽出 `freshDeviceID()`；两个脚本用 `-target`（非 `-scheme`）、关签名、图标由 `assets/` 注入，产出 TrollStore 可装的未签名 IPA |
+| 12 | 构建与版本 | `App/Info.plist`、`App/ReceiverConfiguration.swift`、新增 `build.sh` / `pack.sh` | `CFBundleVersion` 17→36（本分支逐版递增）；打开文件共享便于导出日志；`deviceID` 改为可变并抽出 `freshDeviceID()`；两个脚本用 `-target`（非 `-scheme`）、关签名、图标由 `assets/` 注入，`pack.sh` 末尾用 `Tools/CarWithin.entitlements` 做 ad-hoc 预签以携带 Wi-Fi 授权，产出 TrollStore 可装的 IPA |
 | 14 | Wi-Fi 名称 / 信道 / 加密方式要手填 | 新增 `App/WiFiInfo.swift`、`App/ReceiverViewController.swift`、`Tools/generate_project.py` | 把上游一直关着的 `TDS_WIFI_NAME_DETECTION` 打开（`YES`），并加一层私有 `MobileWiFi` 读取。打开 Wi-Fi 设置页即自动读一次当前网络：名称、信道、是否开放都在界面上填好，密码仍为手动输入并保存到 Keychain；任何一层读取失败都退回原样手填，行为与改动前一致 |
 | 13 | 「`0x4301` 被接受、iOS 却不拨号」 | `App/SameDeviceProbe.swift`、`App/ReceiverViewController.swift` | 控制连接等待从 45 秒压到 **8 秒**，超时后按阶梯自动重来（最多 2 轮，间隔 1.5 秒）：第 1 轮换配件标识 + 换 Wi-Fi 组策略 + **换对外名称与 RTSP 端口**，第 2 轮再换 AirPlay 身份 `pi`/`pk`。对外名称同一时刻同步用于 iAP2 识别名、`_airplay` 与 `_tds-carkit` 的 Bonjour 实例名，目的是让 iOS 不再命中「这台接收端上一次会话」的缓存 |
 
@@ -268,8 +268,13 @@ sudo xcode-select -s /Applications/Xcode.app
 #     certificate.p7b   leaf.cer   private.x963
 
 ./build.sh     # → build/source/Release-iphoneos/TDSCarKit.app
-./pack.sh      # → CarWithin-1.0.5-fixed.ipa（未签名，TrollStore 自己签名）
+./pack.sh      # → CarWithin-1.0.5-fixed.ipa（ad-hoc 预签 Wi-Fi 授权，TrollStore 装机时保留）
 ```
+
+`pack.sh` 在打包前会用 `Tools/CarWithin.entitlements` 做一次 ad-hoc 签名（`codesign --force --sign - --entitlements`）。
+这一步不是为了「让系统信任」——签名的信任仍由 TrollStore 的 CoreTrust 绕过负责——而是为了把
+`com.apple.developer.networking.wifi-info` 和 `com.apple.wifi.manager-access` 写进 Mach-O，
+因为 TrollStore 装机时读的是二进制里已有的 entitlements。手工打包时这一步不能省，否则 Wi-Fi 自动读取会退化成手动填写。
 
 `build.sh` 有两处不能改的写法：必须用 `-target`（用 `-scheme` 会把 destination 解析成 macOS，编出 macos 包）；必须 `ASSETCATALOG_COMPILER_APPICON_NAME=""`（本机没有 iOS 模拟器 runtime 时 `actool` 的 thinned 变体会报错），图标改由 `assets/` 注入。
 
@@ -284,7 +289,7 @@ sudo xcode-select -s /Applications/Xcode.app
 | `https://<IP>:9889/features` | 当前会话功能位、编码覆盖、降级级别 |
 | `https://<IP>:9889/viewers` | 每个浏览器接收端的实时状态（帧数、心跳、缓冲） |
 
-## 六、Wi-Fi 名称 / 信道 / 加密方式的自动读取（build 35）
+## 六、Wi-Fi 名称 / 信道 / 加密方式的自动读取（build 36）
 
 需求：**打开设置就自动填好当前连着的 Wi-Fi 名称，自动带出信道和加密方式；密码保持手动输入并保存；开放网络的交互维持原样。** 结论是可以做，但要分清哪些是公开能力、哪些只能走私有接口。
 
@@ -304,7 +309,46 @@ sudo xcode-select -s /Applications/Xcode.app
 
 读到之后填进界面的文案是 `已读取当前 Wi-Fi：E2633，信道 149，加密网络`；如果当前网络和已填名称不一样，只提示、不擅自改：`当前 Wi-Fi 是「XXX」，与已填名称不同。点「读取当前 Wi-Fi」可换成它`。
 
-**如果装完发现名称读不出来**（日志里是 `Wi-Fi 探测：CNCopyCurrentNetworkInfo：没有数据` 且 `NEHotspotNetwork 也没有数据`），说明这份签名里没有 `com.apple.developer.networking.wifi-info`——TrollStore 装未签名包时给的是它自己的默认 entitlements。此时功能自动退化为「手动填写」，不影响连接。要真正启用，需要给包补上这条 entitlement（例如用 `codesign --entitlements` 或 TrollStore 侧的 entitlements 注入后再安装）。
+### build 35 实测：三条来源全部空转，原因是缺授权
+
+build 35 装到机器上，打开设置页的日志是：
+
+```
+Wi-Fi 探测：CNCopyCurrentNetworkInfo：没有数据（缺 wifi-info 授权，或当前不在 Wi-Fi 上）
+Wi-Fi 探测：私有 MobileWiFi：可加载但没有返回网络信息（可能缺少 com.apple.wifi.manager 权限）
+Wi-Fi 探测：NEHotspotNetwork 也没有数据（需要 com.apple.developer.networking.wifi-info 授权 + 定位授权）
+```
+
+三条来源需要的都是**签名里的授权项**，而当时的包是完全未签名的（`code object is not signed at all`）。TrollStore 给这种包只补一份默认授权（`application-identifier=TROLLTROLL.*`、`get-task-allow`、`keychain-access-groups`、`container-required`），里面没有 Wi-Fi 相关的两条。所以功能退化成手动填写——这符合预期，但也说明「不补授权就永远读不到」。
+
+顺带查出 build 35 自己的一个 bug：`WiFiManagerClientCreate` 真实签名是**两个**参数 `(CFAllocatorRef, WiFiManagerClientType)`，build 35 只声明了一个，第二个寄存器里是随机值，函数拿不到合法 type 就返回 NULL。也就是说那句「可加载但没有返回网络信息」未必是授权问题，先得把调用改对。
+
+### build 36 的做法：把授权预签进二进制，让 TrollStore 原样保留
+
+TrollStore 装机时不是「一律使用默认授权」：它用 `SecCodeCopySigningInformation(..., kSecCSRequirementInformation)` 从**二进制已有的签名**里 dump 出 entitlements，再拿这份 entitlement 重签（见 TrollStore `RootHelper/main.m` 的 `dumpEntitlementsFromBinaryAtPath` → `signAdhoc`）。所以只要打 IPA 之前把授权写进 Mach-O，装机后就会带过来。
+
+`Tools/CarWithin.entitlements`：
+
+| 键 | 作用 |
+|---|---|
+| `com.apple.developer.networking.wifi-info` | `CNCopyCurrentNetworkInfo` 与 `NEHotspotNetwork.fetchCurrent` 的准入条件 |
+| `com.apple.wifi.manager-access` | 私有 `MobileWiFi` 的准入条件（注意是 `manager-access`，不是 `manager`），信道只能从这里拿 |
+| `application-identifier` / `com.apple.developer.team-identifier` / `get-task-allow` / `keychain-access-groups` | 与 TrollStore 的默认值**逐字一致**。这四项是给钥匙串用的：AirPlay 身份 `pi`/`pk` 和已保存的 Wi-Fi 密码都存在钥匙串，标识一变就读不出来（等于每次都要重新配对）。 |
+
+`pack.sh` 在 zip 之前多一步：
+
+```bash
+codesign --force --sign - --entitlements Tools/CarWithin.entitlements out/Payload/TDSCarKit.app
+```
+
+几个坑：
+
+- entitlements 文件里**不能写 XML 注释**，`codesign` 用的 AMFI 解析器会报 `AMFIUnserializeXML: syntax error`，非要写在 README 里。
+- 这一步产出的是 ad-hoc 签名（`Signature=adhoc`），TrollStore 会整包重签，不影响安装；但 `codesign -v` 必须能过，否则 TrollStore 读不出授权，会退回默认值。
+- 装完先看日志第一行 `Wi-Fi 探测：授权自检：networking.wifi-info=有，wifi.manager-access=有`。这是 App 用 `SecTaskCopyValueForEntitlement` 自查的（iOS SDK 没公开头文件，靠 `dlsym` 现取）。写「无」就说明授权没带过来，功能会继续退化成手动填写，不会崩。
+- 定位授权也是硬条件（只有 `NEHotspotNetwork` 那条需要）。日志里现在会打 `Wi-Fi 探测：定位授权 使用 App 期间允许 / 已拒绝 / 尚未询问`。`MobileWiFi` 那条**不需要**定位，所以即使定位被拒，名称和信道仍可能读到。
+
+> 注释：`CNCopyCurrentNetworkInfo` 自 iOS 13 起还要求「定位授权 / 已启用 VPN / 由本 App 通过 `NEHotspotConfiguration` 配置的网络」三者之一；本 App 走的是定位授权这条路。
 
 ---
 
