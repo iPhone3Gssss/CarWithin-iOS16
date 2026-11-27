@@ -87,6 +87,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var awaitingNetworkPermission = false
     private var activeWiFiForm: UUID?
     private var fetchingNetwork = false
+    /// 上一次自动填进「Wi-Fi 名称」的值：用户手改过就不再自动覆盖。
+    private var lastAutoSSID: String?
+    /// 上一次自动填进「兼容信道」的值：同上。
+    private var autoChannelText: String?
+    /// 用户亲手改过 Wi-Fi 名称：之后自动读取不再覆盖它（显式点「读取当前 Wi-Fi」除外）。
+    private var ssidTypedByUser = false
     private var canDetectWiFiName: Bool { (Bundle.main.object(forInfoDictionaryKey: "TDSWiFiNameDetection") as? String) == "YES" }
     /// The settings sheet while it is shown.
     private weak var settingsNavigation: UINavigationController?
@@ -448,6 +454,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         ssidField.addTarget(self, action: #selector(networkNameChanged), for: .editingChanged)
         ssidField.addTarget(self, action: #selector(loadWiFiPassword), for: .editingDidEnd)
         channelField.text = String(Int(selectedPreset?.channel ?? UInt8(UserDefaults.standard.object(forKey: "wifiChannel") as? Int ?? 36)))
+        autoChannelText = channelField.text
         openNetworkSwitch.isOn = selectedPreset?.isOpen ?? false
         channelField.keyboardType = .numberPad
         channelField.placeholder = CWL("默认 36，一般无需修改")
@@ -901,7 +908,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         #endif
         wifiPathMonitor.pathUpdateHandler = { [weak self] _ in
-            DispatchQueue.main.async { self?.refreshNetworkAddresses() }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.refreshNetworkAddresses()
+                // 换了 Wi-Fi / 刚连上时顺手把名称、信道刷新一遍：只在这个页面开着、
+                // 且用户没有手改过名称时才动输入框（见 ssidFieldLooksUntouched）。
+                if self.activeWiFiForm != nil { self.refreshCurrentNetwork(requestPermission: false) }
+            }
         }
         // 启动初始化只做一次：实测日志里「MFi 身份 / 构建版本 / 真机运行」整块会刷两遍，
         // 说明 viewDidLoad 被重复执行过。重复执行会重复加载身份、重复注册通知、重复刷日志，
@@ -918,6 +931,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         log(CWL("构建版本 {1} · 界面实例 {2} · 诊断版（/rtsp 报文、/viewers 浏览器状态；控制面静默自动重建、页面冻结自愈）",
             [String(describing: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"), String(instanceIndex)]))
         loadWiFiPassword()
+        // 上一次是在读取信道（私有 MobileWiFi）时被系统终止的：这次起永久停用那条来源。
+        if let note = WiFiInfo.recoverFromPreviousCrash() { log(note) }
         modeChanged()
         #if targetEnvironment(macCatalyst)
         log(CWL("正在 Mac Catalyst 上运行原生 UIKit 接收端"))
@@ -949,7 +964,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private func applyWiFiPreset(_ preset: WiFiPreset) {
         WiFiPresetStore.select(preset.ssid)
         ssidField.text = preset.ssid
+        ssidTypedByUser = false
         channelField.text = String(preset.channel)
+        autoChannelText = channelField.text
         openNetworkSwitch.isOn = preset.isOpen
         passwordField.text = ""
         passwordLoadedForSSID = nil
@@ -1477,6 +1494,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     @objc private func networkNameChanged() {
+        // 走到这里就说明是用户自己改的名称（程序填值的地方都会在之后清零这个标记），
+        // 之后再自动读取当前 Wi-Fi 就不再覆盖它。
+        ssidTypedByUser = true
         passwordLoadedForSSID = nil
         passwordField.text = ""; openNetworkSwitch.isOn = false; passwordStatus.text = ""
         // No table rebuild while the user is typing an SSID or composing Chinese text.
@@ -1510,16 +1530,44 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             networkSummary.text = CWL("让两台设备连接同一个 Wi-Fi。")
         }
     }
-    @objc private func detectNetwork() { refreshCurrentNetwork(requestPermission: true) }
+    @objc private func detectNetwork() { refreshCurrentNetwork(requestPermission: true, force: true) }
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         guard awaitingNetworkPermission, manager.authorizationStatus != .notDetermined else { return }
         awaitingNetworkPermission = false
         guard activeWiFiForm != nil else { return }
         refreshCurrentNetwork(requestPermission: true)
     }
-    private func refreshCurrentNetwork(requestPermission: Bool) {
+    /// `force` 只给「读取当前 Wi-Fi」这个按钮用：用户明确点了，就允许覆盖他手写的名称。
+    private func refreshCurrentNetwork(requestPermission: Bool, force: Bool = false) {
         guard canDetectWiFiName, !running, !waitingForNetwork, !fetchingNetwork, needsNetworkDetails,
-              requestPermission || (activeWiFiForm == nil && (ssidField.text ?? "").isEmpty) else { return }
+              force || ssidFieldLooksUntouched else { return }
+        let form = activeWiFiForm
+        let previousSSID = ssidField.text
+        fetchingNetwork = true
+        // 先查不需要定位授权的来源（CNCopyCurrentNetworkInfo / 私有 MobileWiFi），查不到再退回
+        // NEHotspotNetwork —— 只有那条才需要定位权限，也才可能弹系统授权框。
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = WiFiInfo.current()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.fetchingNetwork = false
+                guard !self.running, !self.ssidField.isFirstResponder, !self.passwordField.isFirstResponder,
+                      self.ssidField.text == previousSSID, self.activeWiFiForm == form, !self.waitingForNetwork else { return }
+                if let snapshot = result.snapshot {
+                    self.log(CWL("已读取当前 Wi-Fi：{1}（来源 {2}）",
+                        [String(describing: snapshot.ssid), String(describing: snapshot.source)]))
+                    for note in result.notes { self.log(CWL("Wi-Fi 探测：{1}", [note])) }
+                    self.applyWiFiInfo(snapshot, previousSSID: previousSSID, force: force)
+                    if requestPermission { self.reloadVisibleSettings() }
+                    return
+                }
+                for note in result.notes { self.log(CWL("Wi-Fi 探测：{1}", [note])) }
+                self.detectWithHotspotAPI(requestPermission: requestPermission, previousSSID: previousSSID, form: form, force: force)
+            }
+        }
+    }
+    /// 公开接口那条路：需要 wifi-info 授权 + 定位授权，能给名称和加密方式（拿不到信道）。
+    private func detectWithHotspotAPI(requestPermission: Bool, previousSSID: String?, form: UUID?, force: Bool) {
         let authorization = locationManager.authorizationStatus
         if authorization == .notDetermined, requestPermission {
             awaitingNetworkPermission = true; locationManager.requestWhenInUseAuthorization(); return
@@ -1532,27 +1580,70 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             return
         }
         fetchingNetwork = true
-        let previousSSID = ssidField.text
-        let form = activeWiFiForm
-        NEHotspotNetwork.fetchCurrent { [weak self] network in
+        WiFiInfo.fetchWithHotspotAPI { [weak self] snapshot in
             DispatchQueue.main.async {
                 guard let self else { return }; self.fetchingNetwork = false
                 guard !self.running, !self.ssidField.isFirstResponder, !self.passwordField.isFirstResponder,
                       self.ssidField.text == previousSSID, self.activeWiFiForm == form, !self.waitingForNetwork else { return }
-                guard let network else {
+                guard let snapshot else {
+                    self.log(CWL("Wi-Fi 探测：NEHotspotNetwork 也没有数据（需要 com.apple.developer.networking.wifi-info 授权 + 定位授权）"))
                     if requestPermission {
                         self.passwordStatus.text = CWL("无法读取 Wi-Fi 名称，请手动填写。")
                         self.reloadVisibleSettings()
                     }
                     return
                 }
-                if self.ssidField.text != network.ssid {
-                    self.ssidField.text = network.ssid; self.networkNameChanged(); self.loadWiFiPassword()
-                }
-                self.refreshNetworkSummary()
+                self.log(CWL("已读取当前 Wi-Fi：{1}（来源 {2}）",
+                    [String(describing: snapshot.ssid), String(describing: snapshot.source)]))
+                self.applyWiFiInfo(snapshot, previousSSID: previousSSID, force: force)
                 if requestPermission { self.reloadVisibleSettings() }
             }
         }
+    }
+    /// 把探测结果填进界面。**不覆盖用户自己敲进去的东西**：
+    /// 名称只在「还停在自动值 / 空着」时改，信道只在「没被手改过」时改，密码一律不动。
+    private func applyWiFiInfo(_ snapshot: WiFiInfo.Snapshot, previousSSID: String?, force: Bool) {
+        let applied: Bool
+        if ssidField.text != snapshot.ssid, ssidField.text == previousSSID, force || ssidFieldLooksUntouched {
+            ssidField.text = snapshot.ssid
+            networkNameChanged()
+            ssidTypedByUser = false        // 这是程序填的，不算用户输入
+            lastAutoSSID = snapshot.ssid
+            loadWiFiPassword()
+            applied = true
+        } else {
+            if lastAutoSSID == nil { lastAutoSSID = snapshot.ssid }
+            applied = ssidField.text == snapshot.ssid
+        }
+        // 「开放网络」只在不涉及已有密码时才自动勾上：万一探测判断错了，
+        // 勾上开关会让启动时把空密码写回钥匙串，等于把用户存的密码删掉——这个代价不能冒。
+        if let open = snapshot.isOpen, (passwordField.text ?? "").isEmpty {
+            openNetworkSwitch.isOn = open
+        }
+        if let channel = snapshot.channel, (1...196).contains(channel) {
+            let current = channelField.text ?? ""
+            if current.isEmpty || current == autoChannelText {
+                channelField.text = String(channel)
+                autoChannelText = String(channel)
+            }
+        }
+        // 每次刷新都重写，不往上叠（Wi-Fi 一变就会刷一次，叠起来会变成一长串）。
+        var lines = [applied
+            ? CWL("已读取当前 Wi-Fi：{1}{2}{3}",
+                [String(describing: snapshot.ssid),
+                 snapshot.channel.map { CWL("，信道 {1}", [String($0)]) } ?? CWL("，信道未知（需手填）"),
+                 snapshot.isOpen == true ? CWL("，开放网络") : snapshot.isOpen == false ? CWL("，加密网络") : ""])
+            : CWL("当前 Wi-Fi 是「{1}」，与已填名称不同。点「读取当前 Wi-Fi」可换成它（密码会按新名称重新读取）。",
+                [String(describing: snapshot.ssid)])]
+        if WiFiCredentials.isTemporary(for: snapshot.ssid) { lines.append(WiFiCredentials.temporaryNotice) }
+        passwordStatus.text = lines.joined(separator: "\n")
+        refreshNetworkSummary()
+    }
+    /// 名称还空着、或仍是「上次自动填的 / 已保存的预设名」—— 只有这两种情况才允许自动改写。
+    private var ssidFieldLooksUntouched: Bool {
+        guard !ssidTypedByUser else { return false }
+        let text = ssidField.text ?? ""
+        return text.isEmpty || text == lastAutoSSID || text == (UserDefaults.standard.string(forKey: "wifiSSID") ?? "")
     }
     @objc private func forgetWiFiPassword() {
         let ssid = ssidField.text ?? ""
@@ -1563,6 +1654,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             if let next = WiFiPresetStore.selected() { applyWiFiPreset(next) }
             else {
                 ssidField.text = ""; passwordField.text = ""; channelField.text = "36"; openNetworkSwitch.isOn = false
+                ssidTypedByUser = false; lastAutoSSID = nil; autoChannelText = channelField.text
                 passwordLoadedForSSID = nil
                 refreshWiFiPresetMenu(); refreshNetworkSummary()
             }
@@ -1576,6 +1668,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             passwordStatus.text = WiFiCredentials.savedMessage(for: config.ssid)
             UserDefaults.standard.set(config.ssid, forKey: "wifiSSID")
             UserDefaults.standard.set(Int(config.wifiChannel), forKey: "wifiChannel")
+            // 存过盘就算「预设名」了：下次自动读取当前 Wi-Fi 时允许把它换掉。
+            ssidTypedByUser = false
+            autoChannelText = channelField.text
             WiFiPresetStore.upsert(ssid: config.ssid, channel: config.wifiChannel, isOpen: openNetworkSwitch.isOn)
             refreshWiFiPresetMenu()
         }
@@ -3023,6 +3118,7 @@ extension ReceiverViewController {
         let isAdding = adding && editable
         if isAdding {
             ssidField.text = ""; passwordField.text = ""; channelField.text = "36"
+            ssidTypedByUser = false; lastAutoSSID = nil; autoChannelText = channelField.text
             openNetworkSwitch.isOn = false; passwordLoadedForSSID = nil; passwordStatus.text = nil
         }
         activeWiFiForm = form
@@ -3069,12 +3165,19 @@ extension ReceiverViewController {
             let reason = hasName ? self.passwordStatus.text : nil
             (self.ssidField.text, self.passwordField.text, self.channelField.text,
              self.openNetworkSwitch.isOn, self.passwordLoadedForSSID, self.passwordStatus.text) = previous
+            self.ssidTypedByUser = false
             self.refreshNetworkSummary()
             if let reason {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                     self?.alert(CWL("Wi-Fi 未保存"), reason)
                 }
             }
+        }
+        // 打开这一页就自动读一次当前连着的 Wi-Fi（名称 + 信道 + 是否开放）。
+        // 只在「名称还空着或还是上次自动填的值」时做，绝不覆盖用户手写的值；
+        // 需要定位授权时才会弹系统授权框，且只在公开接口拿不到数据时才走那条路。
+        if canDetectWiFiName, editable, !isAdding, ssidFieldLooksUntouched {
+            DispatchQueue.main.async { [weak self] in self?.refreshCurrentNetwork(requestPermission: true) }
         }
         return controller
     }
