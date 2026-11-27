@@ -128,6 +128,13 @@ struct ReceiverConfiguration {
         return value
     }
 
+    /// 用一次「换标识重试」成功连上了，就把这个标识持久化：
+    /// 否则下一次启动又会退回那个让 iOS 卡住的旧标识，每轮都要空等一次。
+    static func adoptDeviceID(_ value: String) {
+        guard UserDefaults.standard.string(forKey: "receiverDeviceID") != value else { return }
+        UserDefaults.standard.set(value, forKey: "receiverDeviceID")
+    }
+
     /// 一次性的配件标识（MAC 形式）。用于验证 iOS 是否按标识缓存了上一次会话状态。
     static func freshDeviceID() -> String {
         var random = [UInt8](repeating: 0, count: 6)

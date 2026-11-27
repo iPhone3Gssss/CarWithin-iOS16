@@ -122,10 +122,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var screenAdaptation: DispatchWorkItem?
     /// Automatic restarts for lighter settings in this connection; at most two.
     private var autoRestarts = 0
-    /// 「45 秒没有控制连接」的自动重来时间戳：5 分钟内只重来一次，
-    /// 重试成功后由 onControlConnected 清空，避免反复空等 45 秒。
-    /// 刻意不在启动流程里复位——重试本身要经过 toggleReceiver，复位会把额度又填满。
-    private var lastStartRetryAt: Date?
+    /// 「iOS 没有发起控制连接」的自动重来次数：每次启动最多 2 次，成功连上后清零。
+    /// 第 1 次重来会换一个新的配件标识（iOS 可能按标识缓存了上一轮的会话状态）。
+    private var controlWaitRetries = 0
+    /// 下一次启动是否换新配件标识（由上面的自动重来置位）。
+    private var rotateDeviceIDOnNextStart = false
+    /// 这一次 toggleReceiver 是自动重来触发的：启动流程里不能清掉重试额度。
+    private var retryRestart = false
+    /// 本轮临时换上的配件标识；真连上了就把它持久化，避免下次启动又退回让 iOS 卡住的旧标识。
+    private var rotatedDeviceIDInUse: String?
     /// 0 = normal, 1 = 30 FPS, 2 = also at most 720p. Raised by CWL("自动重启") when a browser keeps hitching.
     private var lightLevel = 0
     private var restartingAutomatically = false
@@ -677,8 +682,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         ])
         receiver.onLog = { [weak self] in self?.logUI($0) }; bluetooth.onLog = { [weak self] in self?.log($0) }
         receiver.onControlConnected = { [weak self] in
-            // 控制连接真的建立了，说明这一轮不再是「45 秒空等」，把自动重来的额度还给下一次。
-            self?.lastStartRetryAt = nil
+            // 控制连接真的建立了，说明这一轮不再是「iOS 不发起连接」，把自动重来的额度还回去。
+            self?.controlWaitRetries = 0
+            self?.rotateDeviceIDOnNextStart = false
+            // 换标识重试真的连上了：把这个标识存下来，否则下次启动又退回那个让 iOS 卡住的旧标识。
+            if let self, let rotated = self.rotatedDeviceIDInUse {
+                ReceiverConfiguration.adoptDeviceID(rotated)
+                self.rotatedDeviceIDInUse = nil
+                self.log(CWL("换标识重试成功，已把 {1} 设为固定配件标识", [String(describing: rotated)]))
+            }
             self?.sameDevice.didConnectControl()
         }
         receiver.onAirPlayServiceRegistered = { [weak self] in
@@ -840,23 +852,29 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self?.statusLabel.text = message
         }
         // 0x4301 被 iOS 接受、却始终没有控制连接：这一轮注定失败，等下去只会白等。
-        // 实测同一组参数「重启手机」就能连上，所以先自动拆掉重来一轮（等价于手动 停止 → 等 2 秒 → 启动），
-        // 5 分钟内只重来一次；再不成功就把真实原因（iOS 会话状态卡住）直接显示出来。
+        // 实测同一组参数「重启手机」就能连上，说明是 iOS 侧按配件标识/网络缓存了会话状态。
+        // 处理：换一个新配件标识 + 换一种 Wi-Fi 组策略重来一轮（等价于手动 停止 → 等 2.5 秒 → 启动），
+        // 每次启动最多 2 次；再不成功就把真实原因和可执行动作直接显示出来。
         sameDevice.onControlWaitTimedOut = { [weak self] message in
             guard let self else { return }
-            let retriedRecently = self.lastStartRetryAt.map { Date().timeIntervalSince($0) < 300 } ?? false
-            // 回到后台时不自动重启：App 的内置 5 秒提示就是让用户去「设置」里关掉再打开 Wi-Fi，
+            // 回到后台时不自动重启：App 的内置提示就是让用户去「设置」里关掉再打开 Wi-Fi，
             // 此刻他多半正在设置里，替他重启只会撞上一个不可见的新会话。
-            guard self.running, self.modeControl.selectedSegmentIndex == 1, !retriedRecently,
+            guard self.running, self.modeControl.selectedSegmentIndex == 1,
+                  self.controlWaitRetries < 2,
                   UIApplication.shared.applicationState == .active else {
                 self.stop()
                 self.statusLabel.text = message
                 return
             }
-            self.lastStartRetryAt = Date()
+            self.controlWaitRetries += 1
+            self.rotateDeviceIDOnNextStart = true
             self.stop()
-            self.statusLabel.text = CWL("iOS 未发起控制连接，正在自动重试 1 次…")
-            self.log(CWL("iOS 未发起控制连接，自动重来一轮（拆掉会话，2.5 秒后重新启动）"))
+            // 必须在 stop() 之后置位：stop() 会把所有「这一轮」的临时标记清干净。
+            self.retryRestart = true
+            self.statusLabel.text = CWL("iOS 未发起控制连接，正在换配件标识自动重试 {1}/2…",
+                [String(describing: self.controlWaitRetries)])
+            self.log(CWL("iOS 未发起控制连接，自动重来第 {1}/2 轮（换新配件标识 + 换 Wi-Fi 组策略，2.5 秒后重启）",
+                [String(describing: self.controlWaitRetries)]))
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
                 guard let self, !self.running else { return }
                 self.toggleReceiver()
@@ -1680,17 +1698,36 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             return
         }
         if modeControl.selectedSegmentIndex == 1 {
+            // 自动重来的标记只作用于紧接的这一次启动：无论这一轮能不能真正起来，先消费掉，
+            // 免得它一直挂着，把后面的手动启动也当成「重来」（那样就不会复位重试额度与编码覆盖）。
+            let retryRestartThisTime = retryRestart
+            retryRestart = false
             guard let identity else { return }
             guard let address = localCarPlayAddress else { waitForLocalNetwork(); return }
             var config = ReceiverConfiguration(name: nameField.text ?? "CarWithin", address: address,
                 ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: soundOutput != .phone,
                 videoOutputPort: outputPort, secureVideoOutputPort: httpsPort,
                 deviceID: ReceiverConfiguration.persistentDeviceID())
-            if !restartingAutomatically {
+            if !restartingAutomatically && !retryRestartThisTime {
                 autoRestarts = 0; lightLevel = 0; reportedScreen = nil; primaryViewer = nil
                 lastScreenRestartAt = nil
+                controlWaitRetries = 0
+                rotateDeviceIDOnNextStart = false
                 // 每次手动启动都从用户设置出发：清掉上一轮 H.265 降级留下的编码覆盖。
                 CarPlayInfo.resetRuntimeOverrides()
+            }
+            // 自动重来：换一个新配件标识（iOS 可能按标识缓存了上一轮失败的会话状态），
+            // 并且第一次 0x4301 不带 Wi-Fi 组（本机与 iPhone 已在同一网络，带组只会让 iOS 再「加入」一次）。
+            let rotatingDeviceID = rotateDeviceIDOnNextStart
+            rotateDeviceIDOnNextStart = false
+            if rotatingDeviceID {
+                config.deviceID = ReceiverConfiguration.freshDeviceID()
+                rotatedDeviceIDInUse = config.deviceID
+                sameDevice.firstSendIncludesWiFi = false
+                log(CWL("本轮换用新的配件标识 {1}，且 0x4301 先不带 Wi-Fi 组", [String(describing: config.deviceID)]))
+            } else {
+                rotatedDeviceIDInUse = nil
+                sameDevice.firstSendIncludesWiFi = true
             }
             configureDisplay(&config)
             do { try config.validate() } catch {
@@ -1935,6 +1972,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     private func stop() {
+        // 这一轮的所有临时标记都在这里归零；自动重来需要跨过 stop() 保留的标记，
+        // 由调用方在 stop() 之后再置位（见 onControlWaitTimedOut）。
+        retryRestart = false
         localStartupID = nil
         networkStartupTask?.cancel()
         networkStartupTask = nil

@@ -38,9 +38,13 @@ final class SameDeviceProbe {
     var onLog: ((String) -> Void)?
     var onFinished: ((String) -> Void)?
     var onStage: ((String) -> Void)?
-    /// 0x4301 已被 iOS 接受，但 45 秒内没有任何控制连接。说明这一轮注定失败。
+    /// 0x4301 已被 iOS 接受，但一直没有控制连接。说明这一轮注定失败。
     /// 拆整轮会话是界面的职责（探针只能停自己），所以这里只上报，不自行 finish。
     var onControlWaitTimedOut: ((String) -> Void)?
+    /// 第一次 0x4301 是否带 Wi-Fi 组；后面两次补发依次取反、再回到第一次的取值。
+    /// 本机与 iPhone 本来就在同一网络，带组只是让 iOS 再「加入」一次，
+    /// 里面写死的 WPA2 / 信道很可能与实际 AP 不符 —— 这是唯一可能让 iOS 静默放弃的字段。
+    var firstSendIncludesWiFi = true
 
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, expectsLocalControl: Bool = true) {
         stop(); active = true; self.identity = identity; self.configuration = configuration
@@ -64,13 +68,17 @@ final class SameDeviceProbe {
                 guard let self, self.active, self.generation == run, !self.requested else { return }
                 self.finish(CWL("会话启动超时（链路={1}，认证={2}，识别={3}）", [String(describing: self.linked), String(describing: self.authenticated), String(describing: self.identified)]))
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in
+            // 成功的会话里 iOS 都在 0-1 秒内发起控制连接：18 秒还没有 TCP 就说明这一轮废了，
+            // 早一点交给界面换参数重来，比空等 45 秒有用。
+            let controlWait: TimeInterval = 18
+            DispatchQueue.main.asyncAfter(deadline: .now() + controlWait) { [weak self] in
                 guard let self, self.active, self.generation == run, self.expectsLocalControl, !self.controlConnected else { return }
-                // 18:06 与 18:20 两次日志：同一组 SSID / 密码 / 信道 / 加密类型，重启前一次控制连接都没有，
-                // 重启后同一秒就连上。所以这不是凭据问题，而是 iOS 侧的会话状态卡住。
+                // 18:06 / 20:45 两次日志：同一组 SSID / 密码 / 信道 / 加密类型，重启前一次控制连接都没有，
+                // 重启手机后同一秒就连上。所以这不是凭据问题，而是 iOS 侧的会话状态卡住。
                 // 旧文案「请检查 Wi-Fi 名称和密码」把人引到错误方向，且这一轮会话已经废了，
                 // 改由界面决定要不要自动拆掉重来一轮。
-                let text = CWL("iOS 未发起 CarPlay 控制连接（已等 45 秒）：这不是 Wi-Fi 名称或密码的问题，是 iOS 侧的会话状态卡住了。请在「设置」里关闭再打开 Wi-Fi，或重启 iPhone 后重试。")
+                let text = CWL("iOS 未发起 CarPlay 控制连接（已等 {1} 秒）：不是 Wi-Fi 名称或密码的问题。请在「设置」里关闭再打开 Wi-Fi 后重试，仍不行再重启 iPhone。",
+                    [String(describing: Int(controlWait))])
                 if let onControlWaitTimedOut = self.onControlWaitTimedOut {
                     self.onLog?(text)
                     onControlWaitTimedOut(text)
@@ -92,9 +100,9 @@ final class SameDeviceProbe {
         controlConnected = true
         stage(CWL("CarPlay 控制连接已建立，正在协商会话"))
     }
-    private func requestSession(_ configuration: ReceiverConfiguration) throws {
+    private func requestSession(_ configuration: ReceiverConfiguration, includeWiFi: Bool) throws {
         // 调试开关：不发 Wi-Fi 组，用于验证 iOS 是否在尝试加入该网络时卡住。
-        let omitWiFi = UserDefaults.standard.bool(forKey: "cw.noWiFiGroup")
+        let omitWiFi = !includeWiFi || UserDefaults.standard.bool(forKey: "cw.noWiFiGroup")
         let wifi = omitWiFi ? nil : try AccessoryMessages.WiFi(ssid: configuration.ssid, password: configuration.password, channel: configuration.wifiChannel)
         // 调试开关：改用 127.0.0.1 告知地址，绕开「本机经 AP 回连自身」的限制。
         let useLoopback = UserDefaults.standard.bool(forKey: "cw.loopbackAddress")
@@ -194,7 +202,7 @@ final class SameDeviceProbe {
         guard requested, !resentAfterBonjour, let configuration else { return }
         resentAfterBonjour = true
         onLog?(CWL("AirPlay 服务通告完成，补发一次 0x4301"))
-        do { try requestSession(configuration) }
+        do { try requestSession(configuration, includeWiFi: firstSendIncludesWiFi) }
         catch { onLog?(CWL("补发 0x4301 失败：{1}", [String(describing: error)])) }
     }
     /// 回复 0x4301 的唯一入口：等通告 => 等满 startDelay => 发。
@@ -236,16 +244,17 @@ final class SameDeviceProbe {
     }
     private func beginStart(_ configuration: ReceiverConfiguration) {
         pendingStart = nil
-        do { try requestSession(configuration) }
+        do { try requestSession(configuration, includeWiFi: firstSendIncludesWiFi) }
         catch { finish(CWL("会话请求失败：{1}", [String(describing: error)])); return }
         if !requested && expectsLocalControl {
             let run = generation
-            for delay in [3.0, 6.0, 9.0] {
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                    guard let self, self.active, self.generation == run, !self.controlConnected else { return }
-                    do { try self.requestSession(configuration) }
-                    catch { self.finish(CWL("会话重试失败：{1}", [String(describing: error)])) }
-                }
+            // 只补发一次，而且换一种 Wi-Fi 组策略：成功的会话里 iOS 都在 0-1 秒内就连，
+            // 重复发同样的 0x4301 不会改变 iOS 的决定，反而可能让它的状态机重新开始计时。
+            // 哪一次生效，日志里的「Wi-Fi 组 发送 / 不发」能直接看出来。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+                guard let self, self.active, self.generation == run, !self.controlConnected else { return }
+                do { try self.requestSession(configuration, includeWiFi: !self.firstSendIncludesWiFi) }
+                catch { self.finish(CWL("会话重试失败：{1}", [String(describing: error)])) }
             }
         }
         requested = true

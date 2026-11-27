@@ -75,11 +75,14 @@ final class NativeReceiver {
     private var touchSlots = TouchSlots(count: CarPlayInfo.touchContacts)
     private var displaySize: (width: Int, height: Int)?
     // 画面进度：原来 CarPlayMediaSession 只打印前 2 个访问单元，远程看日志无法判断到底有没有出画。
-    // 这里按访问单元累计，每 300 个（60 FPS 下约 5 秒）记一次，并让 /viewers 能随时读到。
+    // 这里按访问单元累计，满 300 个或距上一条满 8 秒就记一次（静止画面帧率低，只按帧数会一直不打印），
+    // 同时让 /viewers 能随时读到实时值。
     private let videoStatsLock = NSLock()
     private var videoUnits = 0
     private var videoBytes = 0
     private var videoFirstUnitAt: Date?
+    private var lastVideoProgressAt: Date?
+    private var loggedVideoUnits = 0
     private var nightMode: Bool?
     private var generation = UUID()
     private var airPlayIdentity: AirPlayCredentials?
@@ -882,9 +885,13 @@ final class NativeReceiver {
         videoUnits += 1; videoBytes += bytes
         if videoFirstUnitAt == nil { videoFirstUnitAt = Date() }
         let units = videoUnits, total = videoBytes, started = videoFirstUnitAt
+        let now = Date()
+        let due = units % 300 == 0
+            || (units != loggedVideoUnits && now.timeIntervalSince(lastVideoProgressAt ?? .distantPast) >= 8)
+        if due { loggedVideoUnits = units; lastVideoProgressAt = now }
         videoStatsLock.unlock()
-        guard units % 300 == 0, let started else { return }
-        let seconds = max(0.001, Date().timeIntervalSince(started))
+        guard due, let started else { return }
+        let seconds = max(0.001, now.timeIntervalSince(started))
         log(CWL("视频进度：{1} 个访问单元 / {2} KB（{3} 秒，约 {4} 帧每秒）", [
             String(units), String(format: "%.0f", Double(total) / 1024),
             String(format: "%.0f", seconds), String(format: "%.0f", Double(units) / seconds)]))
@@ -892,6 +899,7 @@ final class NativeReceiver {
     private func resetVideoStats() {
         videoStatsLock.lock()
         videoUnits = 0; videoBytes = 0; videoFirstUnitAt = nil
+        lastVideoProgressAt = nil; loggedVideoUnits = 0
         videoStatsLock.unlock()
     }
     /// /viewers 第一行：一眼看出本机到底有没有收到画面（浏览器没连时也能判断）。
