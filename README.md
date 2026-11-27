@@ -1,195 +1,281 @@
-# CarWithin
+# CarWithin · iPhone 13 Pro / iOS 16.6.1 兼容分支（v17 / build 30）
 
-[English](README.en.md) · **简体中文**
+本文只回答三件事：**原版 1.0.5 在 iPhone 13 Pro + iOS 16.6.1 上为什么连不上**、**为了让它在 iOS 16.6.1 上真正跑通改了哪些地方**、**改完之后整套链路是怎么工作的**。
 
-[![Platform: iOS 16.0+](https://img.shields.io/badge/iOS-16.0%2B-blue)](#下载与安装) [![Status: released](https://img.shields.io/badge/status-released-brightgreen)](#快速开始) [![Release](https://img.shields.io/github/v/release/xmz28/CarWithin?label=release)](https://github.com/xmz28/CarWithin/releases/latest)
+- 基线：上游 [`xmz28/CarWithin`](https://github.com/xmz28/CarWithin) 的 tag **`v1.0.5`（build 17）**，已核验与该版本源码逐字节一致
+- 分支版本：`CFBundleShortVersionString = 1.0.5`、`CFBundleVersion = 30`（记作 v17 / build 30），未签名，TrollStore 安装
+- 实测环境：iPhone 13 Pro / iOS 16.6.1 / TrollStore 未签名 / Wi-Fi 伴音 / 浏览器接收端（Safari，HTTP 与 HTTPS 均测）
+- 产品功能（各类仪表、CarLife、BMS 等）不在本文范围，见未改动的 `README.zh-CN.md` / `README.en.md`
+- 本仓库**不含**：官方 IPA、`App/BundledIdentity/` 三个身份文件（含私钥）、构建产物、运行日志
 
-> **本仓库是 iOS 16.6.1 兼容分支（v17 / build 30）**，基线为上游 tag `v1.0.5`（build 17）。
-> 改动目的是让「本机 CarPlay」在 **iPhone 13 Pro / iOS 16.6.1 / TrollStore 未签名安装**上可用：
-> 手机与浏览器都能出画、有伴音、触控可用，H.264 与 H.265 都能连上，长时间运行不冻屏。
->
-> 相对原版 1.0.5 的**逐文件改动清单、每个坑的根因、构建步骤与实测状态**见
-> **[docs/ios16-compat.md](docs/ios16-compat.md)**（12 个源码文件修改 + 7 处新增，commit 共 24 个文件）。
-> 本仓库不含官方 IPA、`App/BundledIdentity/` 身份文件（含私钥）与构建产物。
+---
 
+## 一、原版 1.0.5 为什么在 iOS 16.6.1 上连不上
 
-CarWithin 在同一台 iPhone 上启动、显示和触控本机 CarPlay。你可以直接在 iPhone 上用导航、音乐等 CarPlay 应用，也可以把画面送到同一局域网的车机浏览器、平板、电脑或另一台手机。浏览器接收支持触控回传。
+iOS 把「本机 CarPlay」当成一台**真实车机**在验收：配件侧只要时序不对或逻辑自相矛盾，它会直接拆会话，不降级、不重试、也不告诉你原因。原版在这台机器上有 4 个会让流程走不完的缺陷，和 1 个「能连上但活不久」的缺陷。
 
-![CarWithin 连接示意图：iPhone 本机显示，也可输出到浏览器、无线 CarLife、兼容仪表或实验性 AirPlay。](docs/images/carwithin-connections-zh.png)
+### 缺陷 1：`0x4301` 抢在 Bonjour 通告之前发出 —— 握手根本没开始
 
-## 下载与安装
+原版收到 iOS 的 `0x4300`（CarPlay 可用通知）后，**立即**回 `0x4301`（启动会话请求，里面带地址、端口、deviceID、Wi-Fi 组）：
 
-- [从 GitHub Releases 下载](https://github.com/xmz28/CarWithin/releases/latest)。当前版本为 **1.0.5（构建 17）**。
-- 下载 `CarWithin-1.0.5-unsigned.ipa`，用支持 IPA 的侧载工具按自己的签名方式签名并安装。按设备提示完成开发者信任或开启开发者模式。
-- 最低安装目标为 iOS/iPadOS 16.0，arm64；iOS 15 不支持安装。安装目标降低不等于所有旧系统均已实测，iOS 16.x 的本机 CarPlay、声音和后台行为仍需对应设备验证。实际可用性取决于设备、系统版本和签名方式。CarWithin 使用 iOS 私有接口，系统升级后可能需要重新验证。
+```swift
+// 原版 App/SameDeviceProbe.swift
+if controlConnected || (!expectsLocalControl && requested) { return }
+try requestSession(configuration)          // ← 立刻回 0x4301，没等任何事
+```
 
-## 1.0.5 更新
+而这时本机的 AirPlay 服务（`_airplay._tcp`）**可能还没在 Bonjour 上通告出来**，iOS 也还没完成服务发现。实测对照很干净：
 
-- 新增极核 SE+ 5/5.5 寸、AE2 Pro 5 寸和春风 5/6.2 寸适配入口，调整仪表菜单顺序。
-- 新增可选的蚂蚁 ANT BMS 实时读取与电池卡片，默认关闭。
-- App 和浏览器接收页支持中英文；部分新增适配提示仍使用中文。
-- 改进 Wi-Fi 密码保存、CarLife 发现及 AirPlay 连接恢复，完善赞赏支持和贡献者名单。
-- 设置增加「反馈与建议」，位于「诊断与实验」下、「关于」上。
+- 成功的会话里，`_airplay._tcp` 通告比 `0x4301` **早约 2 秒**
+- 失败的会话里，两者**落在同一秒内**
 
-维护者已验证已有功能的兼容性。新增极核、春风及 ANT BMS 尚缺少维护者对应硬件实测，不把编译或模拟协议测试当作所有型号均已兼容。
+iOS 拿到一个「地址有了、但服务还查不到」的 `0x4301`，本次会话就直接作废：45 秒后 App 只能报「未收到 CarPlay 控制连接，请检查 Wi-Fi 名称和密码后重试」——这句提示其实是误导，密码是对的，是时序错了。
 
-## 快速开始
+> 这是最致命的一处：它让后面的配对、SETUP、`/info` 一次都跑不到。
 
-1. **在 iPhone 上用 CarPlay。** 打开 CarWithin，按提示在「Wi-Fi 与网络」保存当前 Wi-Fi 信息，然后点「启动 CarPlay」。画面出现后即可在 iPhone 上触控，或切换全屏。
-2. **用另一台设备接收。** 在「设置 → 当前输出」选择「浏览器」，进入「输出设置」打开「局域网接收页」。让接收设备和 iPhone 连到同一 Wi-Fi。网络可以没有互联网，也可以使用其他设备的热点；运行 CarWithin 的 iPhone 必须加入 Wi-Fi。启动 CarPlay 后，在接收设备的浏览器打开 App 显示的 HTTP 地址。
-3. **用本机 Safari 接收。** CarPlay 启动后，进入「设置 → 输出设置」，点「在本机浏览器打开」。如果网页显示「开始播放」，点一下即可。
-4. **停止共享。** 用完在 iPhone 上停止 CarPlay。局域网接收页目前没有登录校验，可访问地址的设备可以观看与触控。请在信任的网络中使用。
+### 缺陷 2：`requested` 漏置 —— 20 秒兜底把已经全通的会话杀掉
 
-## 浏览器的 HTTP、HTTPS 与声音
+同一个函数里还有一条 iOS 16 特有的顺序问题：**控制连接常常比 `0x4300` 先到**（pair-verify 已经过了）。原版在 `controlConnected == true` 时直接 `return`，却没有把 `requested` 置为 `true`：
 
-| 方式 | 适用场景 | 默认端口 |
-| --- | --- | --- |
-| HTTP | 首次连接、排查网络，或浏览器需要 MSE 兼容播放时 | 9888 |
-| HTTPS | 浏览器支持 WebCodecs，且希望减少画面延迟时 | 9889 |
+```swift
+if controlConnected || (!expectsLocalControl && requested) { return }   // requested 仍是 false
+```
 
-HTTP 端口在「设置 → 输出设置」修改；HTTPS 端口和证书在「设置 → HTTPS 设置」修改。HTTPS 端口留空时通常使用 HTTP 端口加 1。始终以 App 当前显示的完整地址为准。
+`start()` 里那个 20 秒兜底定时器只看 `requested`：
 
-### 配置 HTTPS
+```swift
+DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
+    guard self.active, self.generation == run, !self.requested else { return }
+    self.finish("会话启动超时（链路=…，认证=…，识别=…）")
+}
+```
 
-1. 先在**接收设备**上打开 HTTP 接收页，再点「配置 HTTPS」。核对页面提示与 iPhone 日志中的证书指纹。
-2. **iPhone 或 iPad** 下载并安装描述文件，然后在系统「通用 → 关于本机 → 证书信任设置」中开启对该证书的完全信任。**Android** 下载 Android 证书，按页面指引在系统设置中安装为 CA 证书。菜单名称随系统和品牌而异。
-3. 打开 App 显示的 HTTPS 地址。如果浏览器没有 WebCodecs，网页会使用兼容播放。
+于是**会话已经建立、甚至已经在出画面**，20 秒一到照样被自己拆掉，日志上表现为「链路/认证/识别全是 true，却报启动超时」。
 
-### 使用域名地址
+### 缺陷 3：事件通道拒绝第二次连接 —— 关键帧、触控、夜间模式全部发不出去
 
-在「HTTPS 设置」选择地址方案：
+iOS 16 的事件通道（加密 RTSP）行为是「**先连、断开、再连**」。原版的处理是「槽位里已有连接就拒绝新连接」：
 
-- **本地 IP**：直接用手机的局域网地址，按上面步骤安装并信任本地证书。
-- **sslip.io**：根据当前 IP 生成域名，无需注册账号。它仍使用本地证书，需要接收设备信任；DNS 解析通常需要互联网。IP 改变后，以 App 显示的新地址为准。
-- **DuckDNS**：填写专用的 `name.duckdns.org` 与 Token，点「更新到当前 IP」更新解析。使用外部 ACME 工具申请域名证书，并将含私钥和完整证书链的 P12/PFX 导入 App。App 不自动申请或续期证书；IP 改变后需重新更新解析，证书到期前需重新导入。Token、证书和文件密码保存在本机 Keychain。
+```swift
+// 原版 App/CarPlayMediaSession.swift
+private func acceptEvent(_ connection: MediaTCPConnection) {
+    guard event == nil else { connection.stop(); return }   // ← 第二次连接被拒
+    ...
+}
+```
 
-域名不建立公网隧道，也不保证绕过特斯拉等车机对局域网访问的限制。DuckDNS 的真实域名、公开证书和车机完整连接尚未验证，不把它写成已适配特斯拉。
+旧连接此时已经死了但槽位没被清空 → 新连接被拒 → `hasEventChannel` 永远 `false` → 所有经事件通道下发的命令全部失效：
 
-### 选择声音输出
+- `forceKeyFrame`（关键帧请求）发不出去 → 浏览器/本机解码器拿不到 IDR，**卡在首帧或黑屏**
+- `hidSendReport`（触控）发不出去 → **点了没反应**
+- `setNightMode`、`requestSiri` 同样失效
 
-- **由 iPhone 输出**是默认方式。声音走 iPhone 当前选中的扬声器或蓝牙设备，iPhone 连上车机蓝牙时可由车机播放。
-- **随画面传输（Wi-Fi）**会让浏览器播放伴音。在「设置 → 声音」选择后重新启动 CarPlay。网页先播放画面，再尝试自动出声。如果浏览器拦截音频自动播放，点「开启声音」即可。通话和 Siri 的声音留在 iPhone。
-- 电脑网页点「全屏」后可按 Esc 退出。点「统计」可以查看解码模式、丢帧和音频缓冲等信息。
+### 缺陷 4：`pair-verify` 遇到不认识的控制器就抛错 —— 静默停滞
 
-## 画面设置与车辆按钮
+配件身份（`App/BundledIdentity/`）和 `receiverDeviceID` 是稳定的，所以 iPhone 侧会缓存上一次的配对记录；而 App 重装 / TrollStore 覆盖升级 / 清数据后，App 侧的配对库是空的。此时走到 `pair-verify`：
 
-- **跟随车机。** 浏览器会报告接收窗口尺寸。多个接收页同时连接时，第一个接收页决定画面规格，其他接收页观看同一视频流。主接收页关闭后，可由剩余接收页接管。
-- **固定尺寸。** 如果车机拉伸画面，或遇到黑屏、卡顿，可在「设置 → 画面」试用固定分辨率、30 FPS 和 H.264。配置改变可能需要重启 CarPlay。
-- **车辆按钮。** 在「设置 → 车辆」可启用车辆按钮、选取自己的图标，或恢复默认。图标更改在下次启动 CarPlay 时生效。App 全屏时，可从 CarPlay 主屏幕点车辆按钮退出。如果未显示车辆按钮，可以点左上角退出。
-- **画中画与后台。** 在设置首页的「后台与画中画」分组选择开启时机，默认为「离开 App 时」，也可选择「出画面后立即」或关闭自动开启。使用锁屏继续运行前，在 iPhone 的「设置 → 通用 → CarPlay → CarWithin」开启「锁定时允许 CarPlay」。画中画只显示实时画面，触控在 App 或浏览器中完成。
+```swift
+// 原版 Sources/TDSCarKitCore/Pairing.swift
+guard let idData = sub[1], let id = String(data: idData, encoding: .utf8),
+      let signature = sub[10], let trustedKey = lookup(id),
+      trustedKey.isValidSignature(signature, ...) else {
+    throw ProtocolError.malformed("untrusted controller or invalid signature")
+}
+```
 
-## Wi-Fi 预设与常用设置
+按 AirPlay 规范，这种情况应回 `kTLVError_Unknown`（`state=2` + `error=1`），让客户端**改走 `pair-setup` 重新配对**。原版直接抛错、关连接，iPhone 那边表现为「verify 走完 M4 就断，永远不发 `auth-setup`」：日志不再增长，也没有报错，就是卡住。
 
-设置顶部提供「使用说明」「Wi-Fi 与网络」「Wi-Fi 预设」「当前输出」和「输出设置」。选择浏览器输出时也可进入「HTTPS 设置」。
+### 缺陷 5：没有任何看门狗 —— 能连上，但活不久
 
-在「Wi-Fi 与网络」添加名称、密码等信息，完成后返回即可自动保存；在「Wi-Fi 预设」可编辑当前预设，开放网络可打开无密码选项。同名 Wi-Fi 只保存一项，再次修改密码会更新原预设。切换网络时，在「Wi-Fi 预设」点选即可。左滑删除预设后还需确认，同时删除该网络保存的密码。Wi-Fi 名称和密码输入时不再反复重建设置页面，减少输入卡顿。固定画面尺寸支持选择常见横屏和竖屏比例。
+前四条修完就能出画面，但原版对「静默失效」完全没有兜底：
 
-CarPlay 运行中部分连接设置会锁定，停止后再修改。CarPlay 外观、驾驶位和声音在设置首页；日志位于「诊断与实验」，版本与更新入口位于「关于」。
+- 控制面被 iPhone 静默断开（TCP 不报错、只是不再有 RTSP 请求）→ 画面冻在最后一帧，只能人工重启
+- 浏览器端 Safari 的 MSE/H.265 解码管线卡死 → `currentTime` 照样在走，原看门狗（只看 `currentTime` + 缓冲滞后）永远不触发，只能手动刷新
+- 屏幕尺寸自适应没有冷却和阈值 → 「重启 → 尺寸又变 → 再重启」叠出 39 秒黑屏
 
-## 其他输出方式
+### 顺带说明两个「不是缺陷、但必须遵守」的约束
 
-- **无线 CarLife。** 适用于兼容无线 CarLife 的车机。让车机与 iPhone 连到同一 Wi-Fi，在 CarWithin 选择 CarLife，再打开车机上的 CarLife，最后启动本机 CarPlay。车机 IP 可手动填写，留空时自动发现。画面与触控走 CarLife，声音可以走车机蓝牙。输出最高为 H.264、1080p、30 FPS。
-- **AirPlay（实验）。** 在输出方式选择 AirPlay，启动 CarPlay 并等待画面就绪。在主界面连接卡片点 AirPlay 图标，选取同一网络中的视频接收器。AirPlay 画面有缓冲，触控仍在 iPhone 上完成，声音沿用 iPhone 或车机蓝牙。
+调试过程中我们踩过、也回退过，写在这里防止后来者改回去：
 
-### 极核 AE4 MAX2+ 6.2 寸仪表
+1. **`enabledFeatures` 不能声明 `altScreen` / `mainBuffered`。** 声明了就等于承诺「我有两条显示树」，而 `/info` 只给得出一块屏幕 → iOS 判**合约违约**，`/info` 之后 0.07 秒 `TEARDOWN`。原版是只回 `["viewAreas"]`（H.265 时加 `hevc`），这一点原版是对的。
+2. **`/info` 的 `hevcInfo` 与 `enabledFeatures` 的 `hevc` 必须同时成立。** 只给 `hevcInfo` 不确认 `hevc`（或反之）同样是违约，H.265 会在 `/info` 后 0.07 秒被拆——这正是「选 H.265 就连不上」的直接原因。
+
+---
+
+## 二、为了让它在 iOS 16.6.1 上跑通，改了什么
+
+全部改动集中在 12 个源码文件 + 7 处新增，逐条对应上面五个缺陷：
+
+| # | 对应缺陷 | 文件 | 改法 |
+|---|---|---|---|
+| 1 | 缺陷 1 | `App/SameDeviceProbe.swift` | 新增 `pendingStart` / `bonjourReady` / `bonjourAt` / `attemptStart()`：收到 `0x4300` 只**挂起**，等 `bonjourDidRegister()`（`_airplay._tcp` 通告上线）后才回 `0x4301`；再按 `startDelay`（默认 0ms，`/startdelay?ms=` 可调）延迟。通告 1.5 秒还不上线则按原样兜底回一次，绝不无限等 |
+| 2 | 缺陷 2 | `App/SameDeviceProbe.swift` | 控制连接先到的分支改为 `requested = true; return`，20 秒兜底不再误杀已通会话 |
+| 3 | 缺陷 3 | `App/CarPlayMediaSession.swift` | `acceptEvent` 改成**顶替旧连接**（`if let old = event { old.stop() }`），事件通道槽位不再被死连接占死 |
+| 4 | 缺陷 4 | `Sources/TDSCarKitCore/Pairing.swift` | 未知控制端不再抛错，按规范回 `TLV8 [6=2, 7=1]`（`kTLVError_Unknown`）；`App/NativeReceiver.swift` 配合做成**一次性**开关（`forgetArmed`，配对成功即复位），避免第二次 verify 又被回 Unknown 造成死循环 |
+| 5 | 缺陷 5 | `App/NativeReceiver.swift` | 控制面静默看门狗：独立队列 3 秒一跳 + RTSP 队列探针（区分「iPhone 停发」和「自己主线程卡死」），静默 10 秒告警、25 秒重建会话（受 `sameDeviceAttempts < 3` 限制） |
+| 6 | 缺陷 5 | `App/ReceiverViewController.swift` | ① 会话被拆后 `0→1→2` 阶梯降级（去 `hevcInfo` → 回落 H.264），同设备最多 3 次，不再无限重连；② 尺寸自适应：延迟 3 秒、阈值 8%（`abs(a-b)*12 <= max`）、30 秒冷却、未出画且会话 <25 秒不重启、统一受 `autoRestarts`（≤2）与总开关约束 |
+| 7 | 缺陷 5 | `App/BrowserReceiverPage.swift` + `App/Localization/Receiver.en.html` | 冻屏判据改成「浏览器真正呈现的帧数」（`requestVideoFrameCallback`，回退 `getVideoPlaybackQuality`）；自愈阶梯：3 秒就地恢复 → 再 2.5 秒重建播放器 → MSE 二次冻结自动切 WebCodecs → 2 分钟 3 次自动刷新（`sessionStorage` 限 2 次/5 分钟）；MSE 裁剪保守化（关键帧 ≤ `now-4`、跨度 >8 秒） |
+| 8 | 缺陷 1~5 的可观测性 | `App/VideoOutputServer.swift` | 新增 `/log`、`/log.txt`、`/log.html`、`/rtsp`（整轮 RTSP 原文）、`/features`（`bit26`/`sessionFeatures`/`forceRepair`/编码覆盖/降级级别）、`/tune`、`/startdelay`、`/viewers`；解析页面 2 秒心跳 `hb`，帧数 4 秒不涨就记「画面已 N 秒没有新帧」 |
+| 9 | 诊断支撑 | 新增 `App/AppLog.swift`、`App/RTSPTrace.swift`、`App/MainThreadWatchdog.swift`、`App/NetworkSelfTest.swift` | 进程内日志环形缓冲（免 USB 抓 NSLog）、RTSP 报文留痕、主线程卡死告警（否则日志「突然静止」会被误判成 iPhone 停发）、本机经 AP 回连自身（hairpin）自检 |
+| 10 | 编码一致性 | `App/CarPlayInfo.swift` | 编码降级改**运行时覆盖**（`effectiveCodec` / `omitHEVCInfo` / `codecDegradeStage`），让降级真正改变 `/info`（原来改的是重试配置副本，`NativeReceiver` 按值捕获后看不到，等于白降级） |
+| 11 | 会话功能位 | `App/CarPlayMediaSession.swift` | `enabledFeatures` 默认取「iPhone 提议 ∩ {`viewAreas`, 必要时 `hevc`}」，与 `/info` 严格一致；不再读取被旧版本写坏的持久化开关 `cw.limitedFeatures`；保留 `/features?session=full` 做 A/B 对照 |
+| 12 | 构建与版本 | `App/Info.plist`、`App/ReceiverConfiguration.swift`、新增 `build.sh` / `pack.sh` | `CFBundleVersion` 17→30；打开文件共享便于导出日志；`deviceID` 改为可变并抽出 `freshDeviceID()`；两个脚本用 `-target`（非 `-scheme`）、关签名、图标由 `assets/` 注入，产出 TrollStore 可装的未签名 IPA |
+
+---
+
+## 三、完整工作原理（iPhone 13 Pro / iOS 16.6.1 实测链路）
+
+一句话概括：**CarWithin 在手机内部把自己伪装成一台 MFi 车机（iAP2 配件），让 iOS 的 CarPlay 栈主动把画面、声音、触控交给它；它再把画面转给本机屏幕和局域网浏览器。**
+
+```mermaid
+sequenceDiagram
+    participant App as CarWithin
+    participant EP as 本机配件端点(iAP2)
+    participant iOS as iPhone 13 Pro / iOS 16.6.1
+    participant S as AirPlay 服务(:7000)
+
+    App->>EP: 创建配件端点(transportType=2) + presence
+    EP->>iOS: iAP2 SYN / 链路建立
+    iOS->>App: 0xAA00 请求证书 → 0xAA01 返回证书链
+    iOS->>App: 0xAA02 挑战 → 0xAA03 私钥签名 → 0xAA05 认证通过
+    iOS->>App: 0x1D00 → 0x1D01 配件识别 → 0x1D02 接受
+    S-->>S: Bonjour 通告 _airplay._tcp
+    iOS->>App: 0x4300 CarPlay 可用
+    App->>iOS: 0x4301 地址/端口/设备ID/Wi-Fi 组（等通告之后）
+    iOS->>S: TCP 连接 + POST /pair-setup、/pair-verify
+    iOS->>S: POST /auth-setup（MFiSAP）
+    iOS->>S: SETUP(无流) → eventPort/timingPort/enabledFeatures
+    iOS->>S: GET /info → 显示树/功能位/hevcInfo
+    iOS->>S: SETUP(streams 110/102/100) → 各流 dataPort
+    iOS->>S: RECORD
+    iOS->>App: 视频 TCP(加密) / 音频 TCP / 加密事件通道
+    App->>iOS: forceKeyFrame、hidSendReport(触控)、setNightMode
+    iOS->>S: POST /feedback（每 2 秒，带 NTP 时间）
+```
+
+### 阶段 0：把手机变成一台「配件」
 
-iPhone 加入仪表 Wi-Fi，选择同名预设，在「当前输出」选择「极核 6.2 寸」。打开极核仪表投屏后启动本机 CarPlay。仪表 IP 默认自动查找，可在「输出设置」关闭后手动填写，原手动地址保留。画面为 1024×480 H.264、最高 25 帧，声音由 iPhone 或蓝牙输出，在手机上操作 CarPlay。
-
-一台仪表已确认正常出画及锁屏后继续更新，其他型号、反复锁屏和长时间使用仍需实测。
-
-AirPlay 视频投放仍为实验功能。当前启动和自动重连可能失败，停止 CarPlay 后接收端可能保留画面。
-
-### 极核 AE2 Pro 5 寸仪表
-
-iPhone 加入仪表 Wi-Fi，开启仪表投屏，在「当前输出」选择「极核 AE2 Pro 5 寸」后启动 CarPlay。IP 在「输出设置」中配置，可自动查找。画面跟随仪表上报尺寸，以 H.264 转码输出，默认 25 FPS。该模式与 SE+ 共用底层输出，但不启用 SE+ 的专属通知应答。已有贡献者单台 AE2 Pro 出画反馈；维护者尚未在本版上对该仪表实测。
-
-### 极核 SE+ 5/5.5 寸仪表
-
-在「当前输出」选择独立的「极核 SE+ 5/5.5 寸」。5/5.5 寸表示这一 Profile 的目标范围，代码共用一套按上报像素尺寸协商的实现，不代表两种物理尺寸已分别完成全面实测。6.2 寸和 SE+ 均默认自动查找仪表 IP，可在「输出设置」关闭后使用原来保存的手动地址。6.2 寸采用独立保留的原版协商和输出，参数仍为 1024×480、25 FPS。
-
-SE+ 可选择 1600×770 全宽或 800×480 兼容画面，以及 25/30/60 FPS。先用 30 FPS 和默认兼容转码，再按需要测试 H.264 直传。直传、持续 60 FPS 和锁屏稳定性尚未完成实机验证。发送帧率不等于仪表刷新率。声音设备可在「设置 → 声音」选择。[实现与验证范围](docs/zeeho-seplus-experimental.md)。
-
-### 九号 7 寸仪表
-
-iPhone 连接仪表 Wi-Fi，在「当前输出」选择「九号 7 寸」。先启动本机 CarPlay，再到九号出行开启投屏导航，并让九号出行留在后台。已在一台七寸仪表上按此顺序确认出画，长时间运行仍待验证。
-
-### 九号 4.3 寸仪表
-
-选择「九号 4.3 寸」，默认仪表地址为 `192.168.169.1`。先启动本机 CarPlay，再到九号出行开启投屏导航并留在后台。此模式参考 N1 90 协议实现，尚未在实物仪表验证。
-
-### 九号 5 寸仪表
-
-iPhone 加入仪表 Wi-Fi，选择同名 Wi-Fi 预设，在「当前输出」选择「九号 5 寸」。直接启动本机 CarPlay。若没有画面，保持 CarWithin 运行，在九号出行开启投屏导航。仪表出画后划掉九号出行，再回到 CarWithin。仪表 IP 默认为 `192.168.1.1`，可在「输出设置」修改。声音由 iPhone 或蓝牙输出，触控在手机上操作。
-
-一台仪表已验证正常出画，多次切后台、锁屏后仍继续更新。用户感知延迟约 500–600 毫秒，其他型号仍需实测。
-
-**启动顺序：先在 CarWithin 点「启动本机 CarPlay」，再到九号出行开启投屏导航。** 不要先让九号出行占用投屏端口，再启动 CarWithin。如果提示 `绑定 …:5012 失败：Address already in use (errno 48)`，先停止 CarWithin、退出九号出行投屏导航及其他投屏 App，再按上述顺序重试。这个错误表示手机本地端口被占用；若 Wi-Fi 同时断开，请另附启动日志排查。五寸仪表是否需要保留九号出行会话因型号而异，以实际出画情况为准；七寸及 4.3 寸按各自章节保留后台会话。
-
-### 台铃 4.3 寸
-
-目前针对 **TL-DASH-V2** 仪表，其他型号和固件仍需验证：
-
-1. iPhone 加入仪表的 Wi-Fi，并在「Wi-Fi 与网络」填写对应名称和密码。
-2. 在「当前输出」选择「台铃 4.3 寸」。仪表 IP 默认为 `192.168.1.1`，需要时在「输出设置」修改。
-3. 开启仪表投屏，退出其他投屏 App，再在 CarWithin 启动本机 CarPlay。主界面连接卡片会显示状态。
-
-仪表画面固定为 480×272、最高 20 FPS。声音由 iPhone 当前的扬声器或蓝牙设备播放；仪表不回传触控，操作在 iPhone 上完成。此模式会自动使用匹配的画面参数，切回其他输出后恢复原设置。
-
-已在本台仪表确认出画和锁屏后恢复更新。锁屏时解码器可能短暂失效，App 会从关键帧重建并继续投屏，切换时可能短暂停顿。持续长播、反复锁屏、异常断网及其他仪表尚未逐项验证。
-
-### 春风 5 寸与 6.2 寸仪表
-
-iPhone 加入仪表 Wi-Fi，在「当前输出」选择对应春风尺寸，开启仪表投屏，再启动 CarPlay。仪表地址在「输出设置」填写；留空会尝试同网段 `.1`，它不一定是真实网关，连接失败时填写实际仪表 IP。春风使用独立 PXC 会话（TCP 10920/10921/10922，10930 探测），画面尺寸按仪表协商并对齐。声音和操作留在 iPhone 或其蓝牙设备。维护者暂无春风仪表，本版连接、出画和后台行为仍需对应设备实测。
-
-### 蚂蚁 ANT BMS 电池卡片
-
-在「设置 → 电池与 BMS」开启读取并明确选择蓝牙设备。此功能默认关闭，只查询实时数据，不修改电池参数。可显示电量、总压、电流、功率、温度和单体压差，并调整卡片位置、大小、透明度和字段。超过五秒无新有效读数时不再显示旧数据。
-
-当前合成到手机 CarPlay 预览和九号 5/7 寸输出；九号 4.3 寸、浏览器及其他仪表输出本版不合成电池卡片。维护者没有 ANT BMS 硬件，连接、后台与型号兼容性仍需实测。[实现范围](docs/ant-bms-display.md)。
-
-## 反馈、赞赏与贡献者
-
-「设置 → 反馈与建议」打开[问卷星反馈问卷](https://v.wjx.cn/vm/e5IX6eZ.aspx)。诊断日志可从「诊断与实验 → 日志 → 复制日志」取得；提交前自行检查和遮挡无关个人信息。
-
-「关于 → 赞赏与支持」可查看赞赏和开发测试贡献名单，「请我喝杯咖啡」提供支付宝、微信入口。赞赏完全自愿，不影响使用、更新或适配安排。
-
-本轮代码贡献鸣谢：[yiquchangge1](https://github.com/yiquchangge1)（SE+）、[武汉 / yuliang-shuji](https://github.com/yuliang-shuji)（AE2 Pro）、[Boos4721](https://github.com/Boos4721)（ANT BMS）、[扫毒单位 / SDDW007](https://github.com/SDDW007)（春风）。GitHub 作者信息和原始提交均保留。
-
-## 检查更新与安装新版
-
-- 在「关于 → 检查更新」查看最新版说明；当前已是最新版时也可以查看详情和下载。完整发布说明可展开查看，「版本记录」可查看历史发布。
-- App 会在前台空闲时自动检查，成功后间隔 24 小时；失败后 15 分钟再试。发现新版本可选择下载、下次再说或此版本不再提醒。CarPlay 运行期间会延后自动检查，并限制安装包下载。
-- 下载完成并校验后弹出系统分享菜单，可交给兼容的签名工具打开，也可以保存到自己选择的文件夹。签名和安装仍需在相应工具中完成，App 不会自行安装 IPA。
-- 从 1.0.0 升级时，旧版检查更新会先打开 GitHub 发布页，需要自行下载并签名安装；安装新版后才有上述 App 内下载与分享流程。
-
-## 常见问题
-
-- **一直停在正在连接 CarPlay。** 等待超过约 5 秒后，App 会显示小字提示。可尝试关闭再打开 iPhone 的 Wi-Fi，并确认网络信息正确；该提示不会打断当前启动。
-- **网页打不开。** 确认 CarPlay 已启动、局域网接收页已打开、两台设备能互访，并用 App 显示的 HTTP 地址先试。能开 HTTP、HTTPS 提示证书问题时，按上面的步骤在接收设备上配置证书。
-- **连接成功但不出画面。** 试用 H.264、较低的分辨率或帧率，也可换浏览器。Redmi K30 5G 的 X 浏览器已实测能播放 HTTP 和 HTTPS。同机的 Chrome 109 曾遇到 H.265 解码失败。若切换网页后出现硬解码器资源不足，重启浏览器再试。
-- **网页有画面但没声音。** 检查是否已选「随画面传输（Wi-Fi）」并重新启动 CarPlay。若网页显示「开启声音」，点一下，再检查接收设备的音量。
-- **如何查版本或反馈问题。** 在「设置 → 关于」查看版本、检查更新或查看发布记录。反馈问题时请附 iPhone 和接收设备型号、系统、浏览器版本、HTTP/HTTPS、编码和分辨率，以及「设置 → 诊断与实验 → 日志」中相关片段。 [提交问题](https://github.com/xmz28/CarWithin/issues)
-
-## 工作原理与许可
-
-iPhone 通过虚拟配件与本机接收端建立 CarPlay 会话。CarWithin 接收 iOS 生成的画面和声音，并把触控传回系统。开启网页输出后，视频通过 WebSocket 送到接收设备，兼容模式用 MSE，支持时可用 WebCodecs 逐帧解码。
-
-CarWithin 基于 tds-car-kit，完整组合程序按 AGPL-3.0-only 分发。原有 GPL-3.0-or-later 代码及第三方组件保留各自许可，详见 LICENSE 和 THIRD_PARTY_NOTICES.txt。CarLife 实现移植自 [OpenXPlay-Stream](https://github.com/OpenXPlay/OpenXPlay-Stream)，采用 AGPL-3.0-only。协议实现参考了 [PlayPort](https://github.com/youcci/playport)、[DiPlay](https://github.com/shihabal3amri/DiPlay) 与 [xcertplay](https://github.com/shilapi/xcertplay)，并使用 MIT 许可的 [BigInt](https://github.com/attaswift/BigInt)。CarWithin 与 Apple 无官方关联。
-
-
-## 作者与支持
-
-### ☕ 请我喝杯咖啡
-
-CarWithin 最初是我出于兴趣做的小工具。感谢大家分享自己的使用体验，帮我发现了不少设备兼容和投屏问题。如果它对你有帮助，欢迎请我喝杯咖啡，支持后续的开发、测试和维护。
-
-| 支付宝收款码 | 微信赞赏码 |
-| :---: | :---: |
-| <img src="docs/support/alipay.png" alt="支付宝收款码" width="156"> | <img src="docs/support/wechat.png" alt="微信赞赏码" width="156"> |
-| [打开支付宝链接](https://qr.alipay.com/fkx16608y1puemmltuocze0) | [查看微信赞赏码大图](docs/support/wechat.png) |
-
-赞赏完全自愿，下载、使用和更新照常。点个 Star、分享项目或反馈问题，也都是支持。
-
-[关注作者（抖音）](https://v.douyin.com/x64M2NbYj0A/)
-
-Copyright © 2026 xmz28
+- `DirectAccessoryTransport` 以 **传输类型 2（Wi-Fi 配件）** 创建本机配件端点，随后发 iAP2 `presence` 探测、`SYN` 建链（会话号由 SYN 载荷给出）。
+- iAP2 消息按 `长度 | 0x40 | 序号 | 确认号 | 会话 | TLV 载荷` 收发，每包都要 ACK，长消息跨包重组（上限 65535 字节）。
+- **认证**：iOS 发 `0xAA00` → App 回 `0xAA01`（`certificate.p7b` 拼出的证书链）；iOS 发 `0xAA02` 挑战 → App 用 `private.x963` 签名回 `0xAA03`；`0xAA05` = 认证通过，`0xAA04` = 被拒。
+- **识别**：iOS 发 `0x1D00` → App 回 `0x1D01`（名称、型号 `CP-Receiver-1`、厂商 `OEM`、序列号、固件版本、语言，以及 USBHost / Bluetooth / **WiFiCarPlay** 三个传输组）→ `0x1D02` = 接受。
+
+### 阶段 1：通告服务，然后才回 `0x4301`
+
+- 本机 **AirPlay/RTSP 服务**默认监听 **7000**（`ReceiverConfiguration.port`，在输出设置里可改），并在这个端口上 Bonjour 通告 `_airplay._tcp`；`0x4301` 告诉 iOS 的就是这个端口。
+- **浏览器接收页面是另一套监听器**：HTTP 默认 **9889**，HTTPS 默认 **9890**（`+1`，WebCodecs 需要安全上下文）。两套服务互不占用。
+- iOS 认为 CarPlay 可用时发 `0x4300`（带各传输组及其能力值）。App 只把请求**挂起**，等 `_airplay._tcp` 通告真正上线（`bonjourDidRegister`）后才发 `0x4301`。
+- `0x4301` 的内容决定了 iOS 往哪连：
+  - group 0：地址
+  - group 1：Wi-Fi 组（SSID、密码、信道、地址、加密方式）——不给这一组，iOS 不会尝试加入网络
+  - 参数 2：端口（大端 4 字节）；参数 3：deviceID（MAC 形式）；参数 5：协议版本 `509.11`
+
+### 阶段 2：配对与认证（RTSP over TCP）
+
+iOS 连上 7000（控制端口）后，先走三段握手，正文均为 plist / TLV8：
+
+| 端点 | 作用 | 实现 |
+|---|---|---|
+| `POST /pair-setup` | SRP-6a 配对（384 字节公钥，3072 位组），M1–M6 | `PairSetup` + `SRPServer` |
+| `POST /pair-verify` | Curve25519 交换 + Ed25519 签名（M1–M4），派生会话密钥 | `PairVerify`；`Control-Salt` 派生控制通道读写密钥 |
+| `POST /auth-setup` | MFiSAP：33 字节（版本 + 对端公钥），用 Curve25519 共享密钥经 `SHA1("AES-KEY")/SHA1("AES-IV")` 派生 AES-CTR，加密「对 `SHA256(双方公钥)` 的签名」+ 证书链回给 iOS | `MFiSAP` |
+
+配对成功后，控制通道的请求/应答正文用 **ChaCha20-Poly1305**（`Control-Salt` 派生）加密。`/pair-setup` 完成或收到 Unknown 回执时，App 会把「强制重配对」开关复位——它只允许生效一次。
+
+### 阶段 3：会话协商（SETUP → /info → SETUP → RECORD）
+
+1. **`SETUP`（不带 `streams`）**：App 起事件监听器与时钟同步端口，回 `eventPort`、`timingPort`、`enabledFeatures`。
+   - `enabledFeatures` 只回 `viewAreas`（H.265 时加 `hevc`）——这是**合约**：声明了 `altScreen`/`mainBuffered` 就必须兑现两条显示树，而 `/info` 只有一块屏，立刻违约。
+2. **`GET /info`**：回二进制 plist，包含功能位图、显示模式与资源（一块显示、分辨率/刷新率/DPI）、音频格式表、`hevcInfo`（H.265 时）、`extendedFeatures`。iOS 也会在 body 里带上它关心的键，App 会把它逐条记进日志。
+3. **`SETUP`（带 `streams`）**：为每条流分配端口
+   - **110 视频**：回 `dataPort`，视频 TCP 由 iOS 主动连入
+   - **100 / 102 音频**：回 `dataPort` + `controlPort` + `streamConnectionID`
+   - 音频格式由 SETUP 的 `audioFormat` 位决定：AAC-LC（44.1k/48k，2ch）或 Opus（16k/24k/48k，1ch）。实测这台机器上是 102 = AAC-LC 44100 Hz / 2ch、100 = Opus 24000 Hz / 1ch（含麦克风/电话方向，这类流不转发给局域网）
+4. **`RECORD`**：iOS 开始推流。
+
+### 阶段 4：三条数据面
+
+**① 视频（流 110，独立 TCP）**
+每帧 = **128 字节头 + body**：
+
+- `header[4] == 0`：加密帧。`ChaCha20-Poly1305`，密钥由 `DataStream-Salt<connectionID>` 派生，nonce = 4 字节 0 + 8 字节小端计数器，AAD = 整个 128 字节头
+- `header[4] == 1`：配置记录（`avcC` / `hvcC` 参数集），也可能出现只有头、没有 body 的空记录（此时沿用上一份参数集，不能当错误断开）
+
+解密后的载荷统一转成 **Annex-B 访问单元**（H.264 以 NAL 5 为随机接入点；H.265 以 NAL 16–21 为随机接入点，含 IDR 19/20），交给下游。
+
+**② 音频（流 100 / 102）**
+同样走独立 TCP + 控制端口；`CarPlayAudio` 用 `AVAudioConverter` 把 AAC / Opus 解成 PCM。通话、Siri 相关的流（`audioType` 为 telephony / speechrecognition）留在 iPhone 上，不往局域网送。
+
+**③ 事件通道（加密 RTSP，双向）**
+密钥由 `Events-Salt` 派生。iPhone → App 是 RTSP 应答；App → iPhone 是 `POST /command` + plist：
+
+| 命令 | 用途 |
+|---|---|
+| `hidSendReport` | 触控（最多 10 指全量上报，缺失的槽位即抬起）、按键 |
+| `forceKeyFrame` | 让 iPhone 立刻编一个 IDR/IRAP（CarPlay 只在开流时给一个关键帧，解码恢复和后来加入的浏览器全靠它） |
+| `setNightMode` | 白天/夜间外观 |
+| `requestSiri` | 起 Siri |
+
+同时 iPhone 每 2 秒 `POST /feedback`，App 回各音频流状态 + `timing` 端口的 NTP 时间戳，用来维持音视频同步。
+
+### 阶段 5：输出到本机屏幕与浏览器
+
+- **本机**：Annex-B → `CMSampleBuffer` → `AVSampleBufferDisplayLayer`（`H264Surface`）直接显示；触控经 `hidSendReport` 回传。
+- **浏览器**：`/stream` WebSocket。先发 `hello`（页面版本、编解码、参数集、是否开音频），随后逐帧推 **AVCC 格式**（长度前缀 + 参数集）；
+  - 兼容模式用 **MSE**（按关键帧切成 fMP4 分段喂 `SourceBuffer`）
+  - 支持时用 **WebCodecs** 逐帧解码（`VideoDecoder` + canvas）
+  - 音频以 PCM 随 WebSocket 下发，页面用 WebAudio 播放
+  - 触控/按键从页面 `{type:'touches'}` 回传到 App，再转成 HID 报告
+  - 页面每 2 秒上报心跳 `hb`（已呈现帧数、就绪态、暂停、缓冲、队列、追加中），手机侧据此判断「是我没发，还是浏览器没画」
+
+### iOS 16.6.1 上必须记住的三个行为
+
+1. **事件通道会「先连、断、再连」**：必须允许顶替旧连接，否则命令通道永久失效（缺陷 3）。
+2. **控制连接可能早于 `0x4300`**：判断「会话是否已建立」不能只看 `requested`（缺陷 2）。
+3. **`/info` 可能晚到**：H.265 时 iPhone 大约晚 5 秒才发 `/info`，这期间 `setNightMode` 会收到 408——属于正常时序，不是故障（启动会慢 5 秒，见遗留问题）。
+
+---
+
+## 四、构建与安装
+
+```bash
+# 前置：完整 Xcode（只有 Command Line Tools 不行）
+sudo xcode-select -s /Applications/Xcode.app
+
+# 回填身份文件（因含私钥，本仓库不含）
+#   从官方 1.0.5 IPA 的 Payload/TDSCarKit.app/ 取出以下三个文件，放入 App/BundledIdentity/
+#     certificate.p7b   leaf.cer   private.x963
+
+./build.sh     # → build/source/Release-iphoneos/TDSCarKit.app
+./pack.sh      # → CarWithin-1.0.5-fixed.ipa（未签名，TrollStore 自己签名）
+```
+
+`build.sh` 有两处不能改的写法：必须用 `-target`（用 `-scheme` 会把 destination 解析成 macOS，编出 macos 包）；必须 `ASSETCATALOG_COMPILER_APPICON_NAME=""`（本机没有 iOS 模拟器 runtime 时 `actool` 的 thinned 变体会报错），图标改由 `assets/` 注入。
+
+## 五、诊断入口（手机 IP 因机而异）
+
+| 地址 | 内容 |
+|---|---|
+| `https://<IP>:9889/` | 浏览器接收页面 |
+| `https://<IP>:9889/log.html` | 实时日志（免 USB） |
+| `https://<IP>:9889/log.txt` | 纯文本日志（抓取时别用 `--max-time` 截断） |
+| `https://<IP>:9889/rtsp` | 整轮 RTSP 请求/应答原文（plist 转 XML，TLV8 转十六进制） |
+| `https://<IP>:9889/features` | 当前会话功能位、编码覆盖、降级级别 |
+| `https://<IP>:9889/viewers` | 每个浏览器接收端的实时状态（帧数、心跳、缓冲） |
+
+## 六、实测状态（iPhone 13 Pro / iOS 16.6.1）
+
+- H.264 与 H.265 均能建立会话并出画
+- 声音、触控（手机端与浏览器端）正常；`/feedback` 严格 2 秒一次
+- 关键帧请求 88–107 ms 返回；无 `TEARDOWN`；无发送积压
+- 冻屏可自愈（浏览器端就地恢复 / 重建 / 自动刷新），手机日志留痕
+
+## 七、遗留问题（未修）
+
+1. `SceneDelegate.willConnectTo` 被多次调用，会产生多个界面实例（日志里「界面实例 1/2/3/4」）。启动日志已做到只打一次，重复注册通知/定时器的根因未除，目前无功能影响。
+2. H.265 启动时 iPhone 约晚 5 秒才发 `/info`，期间 `setNightMode` 收 408，启动慢 5 秒。
+3. 音频流 100（Opus 24000/1ch）会被反复 `SETUP`/`TEARDOWN`，伴随 `Session activation failed`、`后台保持恢复失败（音频路由变化）`、`modesChanged` 成串上报——疑似本机音频路由抢占，与画面无关。
+
+## 八、许可
+
+与上游一致，**AGPL-3.0-only**；第三方组件见 `LICENSE`、`LICENSES/`、`THIRD_PARTY_NOTICES.txt`。CarWithin 使用 iOS 私有接口，与 Apple 无官方关联，系统升级后可能需要重新验证。
