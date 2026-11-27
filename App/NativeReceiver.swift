@@ -74,6 +74,12 @@ final class NativeReceiver {
     private var keyframeReason = ""
     private var touchSlots = TouchSlots(count: CarPlayInfo.touchContacts)
     private var displaySize: (width: Int, height: Int)?
+    // 画面进度：原来 CarPlayMediaSession 只打印前 2 个访问单元，远程看日志无法判断到底有没有出画。
+    // 这里按访问单元累计，每 300 个（60 FPS 下约 5 秒）记一次，并让 /viewers 能随时读到。
+    private let videoStatsLock = NSLock()
+    private var videoUnits = 0
+    private var videoBytes = 0
+    private var videoFirstUnitAt: Date?
     private var nightMode: Bool?
     private var generation = UUID()
     private var airPlayIdentity: AirPlayCredentials?
@@ -132,6 +138,8 @@ final class NativeReceiver {
             guard let self else { return }
             self.stopOnQueue()
             self.videoOutput.onLog = { [weak self] in self?.log($0) }
+            // /viewers 第一行显示本机画面进度：浏览器没连时也能判断到底有没有出画。
+            self.videoOutput.videoProgress = { [weak self] in self?.videoProgress ?? "" }
             self.videoOutput.onAirPlayReady = { [weak self] id in
                 DispatchQueue.main.async { [weak self] in self?.onAirPlayReady?(id) }
             }
@@ -681,6 +689,7 @@ final class NativeReceiver {
             }
             state.didSetup = true
             if state.media == nil {
+                resetVideoStats()
                 let media = CarPlayMediaSession(queue: queue, secret: secret, peerAddress: state.peerAddress,
                                                 audioEnabled: configuration.audioEnabled,
                                                 hevc: CarPlayInfo.effectiveCodec(configuration.videoCodec) == .h265)
@@ -693,6 +702,7 @@ final class NativeReceiver {
                 if let nightMode { media.setNightMode(nightMode) }
                 media.onVideo = { [weak self] data, codec in
                     guard let self else { return }
+                    self.noteVideoUnit(bytes: data.count)
                     #if DEBUG
                     let diagnosticArrival = ProcessInfo.processInfo.systemUptime
                     defer { self.recordPerformance(arrival: diagnosticArrival, bytes: data.count,
@@ -865,6 +875,36 @@ final class NativeReceiver {
     private static let logStamp: DateFormatter = {
         let formatter = DateFormatter(); formatter.dateFormat = "HH:mm:ss"; return formatter
     }()
+    /// 每收到一个访问单元调用一次（receiver 队列）。每 300 个记一次进度：
+    /// 60 FPS 下约 5 秒一条，既能确认画面在走，也不会把日志刷满。
+    private func noteVideoUnit(bytes: Int) {
+        videoStatsLock.lock()
+        videoUnits += 1; videoBytes += bytes
+        if videoFirstUnitAt == nil { videoFirstUnitAt = Date() }
+        let units = videoUnits, total = videoBytes, started = videoFirstUnitAt
+        videoStatsLock.unlock()
+        guard units % 300 == 0, let started else { return }
+        let seconds = max(0.001, Date().timeIntervalSince(started))
+        log(CWL("视频进度：{1} 个访问单元 / {2} KB（{3} 秒，约 {4} 帧每秒）", [
+            String(units), String(format: "%.0f", Double(total) / 1024),
+            String(format: "%.0f", seconds), String(format: "%.0f", Double(units) / seconds)]))
+    }
+    private func resetVideoStats() {
+        videoStatsLock.lock()
+        videoUnits = 0; videoBytes = 0; videoFirstUnitAt = nil
+        videoStatsLock.unlock()
+    }
+    /// /viewers 第一行：一眼看出本机到底有没有收到画面（浏览器没连时也能判断）。
+    var videoProgress: String {
+        videoStatsLock.lock()
+        let units = videoUnits, total = videoBytes, started = videoFirstUnitAt
+        videoStatsLock.unlock()
+        guard units > 0, let started else { return CWL("视频：尚未收到画面") }
+        let seconds = max(0.001, Date().timeIntervalSince(started))
+        return CWL("视频：{1} 个访问单元 / {2} KB / 约 {3} 帧每秒（{4} 秒）", [
+            String(units), String(format: "%.0f", Double(total) / 1024),
+            String(format: "%.0f", Double(units) / seconds), String(format: "%.0f", seconds)])
+    }
     private func log(_ message: String) {
         AppLog.shared.append(Self.logStamp.string(from: Date()) + "  " + message)
         DispatchQueue.main.async { [weak self] in self?.onLog?(message) }

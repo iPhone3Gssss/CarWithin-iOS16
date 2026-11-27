@@ -104,6 +104,8 @@ final class VideoOutputServer {
     /// so it does not start seconds behind live or decode a huge burst first.
     private let maximumReplayFrames = 45
     var onLog: ((String) -> Void)?
+    /// 由 NativeReceiver 注入：本机画面管线的进度，/viewers 第一行原样输出。
+    var videoProgress: (() -> String)?
     var onState: ((String) -> Void)?
     /// Source id (one per viewer) and every finger it holds, normalized; empty releases them.
     var onTouches: ((String, [TouchPoint]) -> Void)?
@@ -418,6 +420,11 @@ final class VideoOutputServer {
         if path == "/viewers" {
             // 一眼看清每个浏览器现在到底在干什么：有没有在收帧、是不是在推进画面、有没有卡住。
             var lines = [String]()
+            // 先给本机画面进度：没有浏览器连接时，这是唯一能判断「到底有没有出画」的入口。
+            if let videoProgress {
+                let progress = videoProgress()
+                if !progress.isEmpty { lines.append(progress) }
+            }
             let stamp = DateFormatter()
             stamp.dateFormat = "HH:mm:ss"
             for client in clients.values.sorted(by: { $0.browserOrder < $1.browserOrder }) {

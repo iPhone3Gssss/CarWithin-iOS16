@@ -122,6 +122,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var screenAdaptation: DispatchWorkItem?
     /// Automatic restarts for lighter settings in this connection; at most two.
     private var autoRestarts = 0
+    /// 「45 秒没有控制连接」的自动重来时间戳：5 分钟内只重来一次，
+    /// 重试成功后由 onControlConnected 清空，避免反复空等 45 秒。
+    /// 刻意不在启动流程里复位——重试本身要经过 toggleReceiver，复位会把额度又填满。
+    private var lastStartRetryAt: Date?
     /// 0 = normal, 1 = 30 FPS, 2 = also at most 720p. Raised by CWL("自动重启") when a browser keeps hitching.
     private var lightLevel = 0
     private var restartingAutomatically = false
@@ -672,7 +676,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             stack.widthAnchor.constraint(lessThanOrEqualToConstant: 720)
         ])
         receiver.onLog = { [weak self] in self?.logUI($0) }; bluetooth.onLog = { [weak self] in self?.log($0) }
-        receiver.onControlConnected = { [weak self] in self?.sameDevice.didConnectControl() }
+        receiver.onControlConnected = { [weak self] in
+            // 控制连接真的建立了，说明这一轮不再是「45 秒空等」，把自动重来的额度还给下一次。
+            self?.lastStartRetryAt = nil
+            self?.sameDevice.didConnectControl()
+        }
         receiver.onAirPlayServiceRegistered = { [weak self] in
             guard let self else { return }
             self.airPlayServiceRegistered = true
@@ -830,6 +838,29 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         sameDevice.onFinished = { [weak self] message in
             self?.stop()
             self?.statusLabel.text = message
+        }
+        // 0x4301 被 iOS 接受、却始终没有控制连接：这一轮注定失败，等下去只会白等。
+        // 实测同一组参数「重启手机」就能连上，所以先自动拆掉重来一轮（等价于手动 停止 → 等 2 秒 → 启动），
+        // 5 分钟内只重来一次；再不成功就把真实原因（iOS 会话状态卡住）直接显示出来。
+        sameDevice.onControlWaitTimedOut = { [weak self] message in
+            guard let self else { return }
+            let retriedRecently = self.lastStartRetryAt.map { Date().timeIntervalSince($0) < 300 } ?? false
+            // 回到后台时不自动重启：App 的内置 5 秒提示就是让用户去「设置」里关掉再打开 Wi-Fi，
+            // 此刻他多半正在设置里，替他重启只会撞上一个不可见的新会话。
+            guard self.running, self.modeControl.selectedSegmentIndex == 1, !retriedRecently,
+                  UIApplication.shared.applicationState == .active else {
+                self.stop()
+                self.statusLabel.text = message
+                return
+            }
+            self.lastStartRetryAt = Date()
+            self.stop()
+            self.statusLabel.text = CWL("iOS 未发起控制连接，正在自动重试 1 次…")
+            self.log(CWL("iOS 未发起控制连接，自动重来一轮（拆掉会话，2.5 秒后重新启动）"))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                guard let self, !self.running else { return }
+                self.toggleReceiver()
+            }
         }
         #if DEBUG
         // Clears screens recorded by automated tests with a simulated browser.

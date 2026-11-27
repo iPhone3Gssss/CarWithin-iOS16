@@ -46,8 +46,11 @@ enum CarScreenStore {
         let legacyKey = "\(display.width)x\(display.height)"
         let legacy = listBeforeUpdate.first { $0.profileKey == nil && $0.key == legacyKey }
         let existing = listBeforeUpdate.first { $0.key == (profileKey ?? legacyKey) } ?? legacy
+        // refreshHz = 0 表示这次没测到（标签页在后台时 rAF 不跑，测不出刷新率）。
+        // 沿用这台屏幕上次的记录，否则标题会丢掉「· 60 Hz」，30/60 FPS 的自动判断也一起被清零。
+        let refreshHz = display.refreshHz > 0 ? display.refreshHz : (existing?.refreshHz ?? 0)
         let screen = CarScreen(width: display.width, height: display.height, devicePixelRatio: display.devicePixelRatio,
-                               refreshHz: display.refreshHz, supportsH265: display.supportsH265, lastUsed: Date(),
+                               refreshHz: refreshHz, supportsH265: display.supportsH265, lastUsed: Date(),
                                profileKey: profileKey, iconWidthMM: existing?.iconWidthMM)
         var list = listBeforeUpdate.filter { $0.key != screen.key && $0.key != legacy?.key }
         list.insert(screen, at: 0)

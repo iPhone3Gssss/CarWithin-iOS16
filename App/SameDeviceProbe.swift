@@ -38,6 +38,9 @@ final class SameDeviceProbe {
     var onLog: ((String) -> Void)?
     var onFinished: ((String) -> Void)?
     var onStage: ((String) -> Void)?
+    /// 0x4301 已被 iOS 接受，但 45 秒内没有任何控制连接。说明这一轮注定失败。
+    /// 拆整轮会话是界面的职责（探针只能停自己），所以这里只上报，不自行 finish。
+    var onControlWaitTimedOut: ((String) -> Void)?
 
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, expectsLocalControl: Bool = true) {
         stop(); active = true; self.identity = identity; self.configuration = configuration
@@ -63,7 +66,17 @@ final class SameDeviceProbe {
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in
                 guard let self, self.active, self.generation == run, self.expectsLocalControl, !self.controlConnected else { return }
-                self.finish(CWL("未收到 CarPlay 控制连接，请检查 Wi-Fi 名称和密码后重试。兼容信道通常可保持默认值。"))
+                // 18:06 与 18:20 两次日志：同一组 SSID / 密码 / 信道 / 加密类型，重启前一次控制连接都没有，
+                // 重启后同一秒就连上。所以这不是凭据问题，而是 iOS 侧的会话状态卡住。
+                // 旧文案「请检查 Wi-Fi 名称和密码」把人引到错误方向，且这一轮会话已经废了，
+                // 改由界面决定要不要自动拆掉重来一轮。
+                let text = CWL("iOS 未发起 CarPlay 控制连接（已等 45 秒）：这不是 Wi-Fi 名称或密码的问题，是 iOS 侧的会话状态卡住了。请在「设置」里关闭再打开 Wi-Fi，或重启 iPhone 后重试。")
+                if let onControlWaitTimedOut = self.onControlWaitTimedOut {
+                    self.onLog?(text)
+                    onControlWaitTimedOut(text)
+                } else {
+                    self.finish(text)
+                }
             }
         } catch { finish(CWL("本机传输失败：{1}", [String(describing: error.localizedDescription)])) }
     }
