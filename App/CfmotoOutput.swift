@@ -87,6 +87,9 @@ final class CfmotoOutput {
         private var lastKeyframe = -Double.infinity
         private var lastCodecFailure = -Double.infinity
         private var status = ""
+        /// 仪表已经开流、但一直等不到可编码画面时用来报一次原因（只报一次）。
+        private var waitedWithoutFrameSince: Double?
+        private var warnedNoFrame = false
 
         init(queue: DispatchQueue, localAddress: String, targetAddress: String, phone: TailingPhoneInfo,
              profile: CfmotoProfile, onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
@@ -120,7 +123,19 @@ final class CfmotoOutput {
                     while active {
                         try connection.checkHealth()
                         let ready = queue.sync { latest != nil }
-                        if !ready { Thread.sleep(forTimeInterval: 0.05); continue }
+                        if !ready {
+                            // 媒体已经协商完、仪表也开流了，但 CarPlay 一帧都没送来：这条日志
+                            // 把「卡在 CarPlay」和「卡在 PXC」分开，省得下次又只能猜。
+                            let now = ProcessInfo.processInfo.systemUptime
+                            if waitedWithoutFrameSince == nil { waitedWithoutFrameSince = now }
+                            else if !warnedNoFrame, now - (waitedWithoutFrameSince ?? now) > 10 {
+                                warnedNoFrame = true
+                                onLog("\(profile.label) 已协商完、仪表也在拉画面，但 CarPlay 10 秒没送来一帧："
+                                    + "问题在 CarPlay 那一侧（先看上面「iPhone 一直没有请求视频流」那条）")
+                            }
+                            Thread.sleep(forTimeInterval: 0.05); continue
+                        }
+                        waitedWithoutFrameSince = nil
                         let remaining = nextFrame - ProcessInfo.processInfo.systemUptime
                         if remaining > 0 { Thread.sleep(forTimeInterval: min(remaining, 0.04)); continue }
                         try connection.waitForH264Request()

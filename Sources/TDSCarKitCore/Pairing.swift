@@ -143,7 +143,11 @@ public final class PairVerify {
                     return TLV8.encode([(6, Data([2])), (7, Data([1]))])
                 }
                 guard trustedKey.isValidSignature(signature, for: peerEphemeral + idData + localEphemeral) else {
-                    throw ProtocolError.malformed("untrusted controller or invalid signature")
+                    // 名字对得上、公钥却不是它签的（本机换过 pi/pk、或钥匙串里的记录是旧的）：
+                    // 这种情况以前直接抛错，控制连接会在 M4 之后被拆掉，日志里看不出原因。
+                    // 回 kTLVError_Unknown 让 iPhone 自己改走 pair-setup，和「本地没记录」同一条路。
+                    reset()
+                    return TLV8.encode([(6, Data([2])), (7, Data([1]))])
                 }
                 keys = Keys(read: Self.derive(secret, salt: "Control-Salt", info: "Control-Write-Encryption-Key"),
                             write: Self.derive(secret, salt: "Control-Salt", info: "Control-Read-Encryption-Key"))

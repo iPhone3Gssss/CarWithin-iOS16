@@ -340,14 +340,17 @@ final class VideoOutputServer {
             if let raw = query.first(where: { $0.name == "session" })?.value {
                 UserDefaults.standard.set(raw == "full", forKey: "cw.fullFeatures")
             }
-            // /features?repair=1|0：是否每次会话都让 iPhone 重新配对（默认 1）。
+            // /features?repair 已停用：以前是「每次会话先拒一次 pair-verify 逼 iPhone 重新配对」，
+            // 10:36 实测这条会把会话毒掉（重新配对后 iPhone 在 auth-setup 前直接挂断）。
+            // 现在只在本机确实没有配对记录时才回「不认识」，改由 App 自动换 pi/pk 让 iPhone 主动重配。
+            // 保留这个键只为让旧脚本不报错，读了也不再生效。
             if let raw = query.first(where: { $0.name == "repair" })?.value {
                 UserDefaults.standard.set(raw == "1" || raw == "on", forKey: "cw.forgetControllers")
             }
             let forced = UserDefaults.standard.object(forKey: "cw.bit26").map { String(describing: $0) } ?? "unset（官方原始行为）"
             let session = CarPlayInfo.fullSessionFeatures
                 ? "full（提议 ∩ 支持，含 altScreen/mainBuffered，会触发合约违约）" : "limited（只回 viewAreas 等基础功能，默认）"
-            let repair = ((UserDefaults.standard.object(forKey: "cw.forgetControllers") as? Bool) ?? true) ? "1（每次重新配对）" : "0（沿用已有配对）"
+            let repair = CWL("已停用（只在本机没有配对记录时才回「不认识」；身份对不上时 App 会自动换 pi/pk）")
             let codecOverride = UserDefaults.standard.string(forKey: "cw.codecOverride") ?? "unset"
             let omit = CarPlayInfo.omitHEVCInfo ? CWL("已关闭") : CWL("已声明")
             let text = "bit26=\(forced)\nsessionFeatures=\(session)\nforceRepair=\(repair)\n"

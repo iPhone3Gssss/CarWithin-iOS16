@@ -137,6 +137,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 第 2 轮才动：换 deviceid 已经证明无效（21:01 那轮换了标识 iOS 照样不拨号），
     /// 而 pi/pk 才是 airplayd 用来记「上一台接收端」的身份，代价是多一次 pair-setup。
     private var rotateAirPlayIdentityOnNextStart = false
+    /// 本次启动是否已经为了「verify 通过但 auth-setup 没来」换过一次身份（每次启动最多一次）。
+    private var identityRotatedForAuth = false
     /// 这一次 toggleReceiver 是自动重来触发的：启动流程里不能清掉重试额度。
     private var retryRestart = false
     /// 本轮临时换上的配件标识；真连上了就把它持久化，避免下次启动又退回让 iOS 卡住的旧标识。
@@ -1014,6 +1016,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     private var selectedPerformance: BrowserPerformance { BrowserPerformance.allCases[max(0, performanceControl.selectedSegmentIndex)] }
     private var followsCarScreen: Bool { sizeModeControl.selectedSegmentIndex == 0 }
+    /// 是否向 iPhone 声明音频编码。春风这类仪表模式必须声明：无线 CarPlay 的每个交互类目
+    /// 都要求压缩音频编码，`/info` 里 0 种音频格式时 iPhone 只发 /feedback，
+    /// 永远不请求 110 视频流（10:17 春风 5 寸实测就是这个卡法）。
+    /// 声音本身仍按「声音输出」的设置走，这里只影响协商时声明什么。
+    private var declaresAudio: Bool { soundOutput != .phone || outputMode.cfmoto }
     /// The screen CWL("跟随车机") sizes for: reported in this run, else the ticked or latest saved one.
     private var targetScreen: CarScreen? { outputMode == .browser ? reportedScreen ?? CarScreenStore.preferred() : nil }
 
@@ -1825,7 +1832,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard let identity else { return }
             guard let address = localCarPlayAddress else { waitForLocalNetwork(); return }
             var config = ReceiverConfiguration(name: nameField.text ?? "CarWithin", address: address,
-                ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: soundOutput != .phone,
+                ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: declaresAudio,
                 videoOutputPort: outputPort, secureVideoOutputPort: httpsPort,
                 deviceID: ReceiverConfiguration.persistentDeviceID())
             if !restartingAutomatically && !retryRestartThisTime {
@@ -1834,8 +1841,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 controlWaitRetries = 0
                 rotateDeviceIDOnNextStart = false
                 rotateAirPlayIdentityOnNextStart = false
+                identityRotatedForAuth = false
                 // 每次手动启动都从用户设置出发：清掉上一轮 H.265 降级留下的编码覆盖。
                 CarPlayInfo.resetRuntimeOverrides()
+            }
+            if outputMode.cfmoto, soundOutput == .phone {
+                log(CWL("春风模式下仍向 iPhone 声明音频编码：无线 CarPlay 要求每个交互类目都有压缩音频编码，"
+                    + "不声明时 iPhone 只发 /feedback、不会请求画面。声音仍按「由 iPhone 输出」播放。"))
             }
             // 自动重来：换一个新配件标识（iOS 可能按标识缓存了上一轮失败的会话状态），
             // 并且第一次 0x4301 不带 Wi-Fi 组（本机与 iPhone 已在同一网络，带组只会让 iOS 再「加入」一次）。
@@ -1910,7 +1922,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     var retry = config
                     if let port = self.liveControlPort { retry.port = port }
                     self.airPlayServiceRegistered = true
-                    self.receiver.rearmForget()
                     self.sameDevice.start(configuration: retry, identity: identity)
                 }
             }
@@ -1926,8 +1937,31 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     var retry = config
                     if let port = self.liveControlPort { retry.port = port }
                     self.airPlayServiceRegistered = true
-                    self.receiver.rearmForget()
                     self.sameDevice.start(configuration: retry, identity: identity)
+                }
+            }
+            // pair-verify 通过、却在 auth-setup 之前被 iPhone 挂断：这是「配对状态对不上」，
+            // 重发 0x4301 只会重复同一个死循环（10:36 连了四轮，每轮一字不差）。
+            // 唯一有效的手段是换掉 AirPlay 接收端身份 pi/pk —— iPhone 手上一份记录都没有时
+            // 它会自己先发 pair-setup，那条路实测能一路走到 RECORD（10:17、21:23）。
+            receiver.onVerifiedNoAuth = { [weak self] in
+                guard let self, self.running else { return }
+                guard !self.identityRotatedForAuth else {
+                    self.log(CWL("已经换过接收端身份，iPhone 仍在 auth-setup 之前挂断：这只能是 iOS 那边的会话状态卡住，"
+                        + "请点「停止 CarPlay」后重新启动；仍不行再关一次 Wi-Fi。"))
+                    self.statusLabel.text = CWL("iPhone 在授权前挂断，请点「停止 CarPlay」后重新启动")
+                    return
+                }
+                self.identityRotatedForAuth = true
+                self.log(CWL("本机与 iPhone 的配对状态对不上（verify 过了、auth-setup 没来），换一套新的 AirPlay 接收端身份重来一次"))
+                self.rotateAirPlayIdentityOnNextStart = true
+                self.stop()
+                // 必须在 stop() 之后置位：stop() 会把「这一轮」的临时标记清干净。
+                self.retryRestart = true
+                self.statusLabel.text = CWL("正在换一套新的接收端身份重试…")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                    guard let self, !self.running else { return }
+                    self.toggleReceiver()
                 }
             }
             // iPhone 用 TEARDOWN 拆掉整会话时，按阶梯自动再试，最多 3 次（严格有上限）：
@@ -1968,7 +2002,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     var retry = config
                     if let port = self.liveControlPort { retry.port = port }
                     self.airPlayServiceRegistered = true
-                    self.receiver.rearmForget()
                     self.sameDevice.start(configuration: retry, identity: identity)
                 }
             }
@@ -2025,7 +2058,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let addresses = ReceiverConfiguration.localIPv4Addresses()
         if !addresses.contains(ipField.text ?? "") { ipField.text = browserAddress ?? addresses.first }
         var config = ReceiverConfiguration(name: nameField.text ?? "CarWithin", address: ipField.text ?? "",
-            ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: soundOutput != .phone,
+            ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: declaresAudio,
             videoOutputPort: outputPort, secureVideoOutputPort: httpsPort,
             deviceID: ReceiverConfiguration.persistentDeviceID())
         configureDisplay(&config)

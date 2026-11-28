@@ -14,10 +14,12 @@ final class NativeReceiver {
     private var localSkipping = false
     private let maximumLocalInFlight = 12
     private var localVideoEnabled = true
-    /// 「假装不认识这个控制端」的一次性开关（只由 RTSP 队列读写）。
-    /// 命中一次 kTLVError_Unknown 后就落下，让紧接着的重新配对 + 再 verify 能通过。
-    private var forgetArmed = true
-    func rearmForget() { queue.async { [weak self] in self?.forgetArmed = true } }
+    /// 控制连接在 pair-verify 通过、但 auth-setup 之前被 iPhone 正常关掉时上报。
+    /// 10:36 实测：这一轮只要出现「先拒一次 verify 逼它重新配对」，重新配对后 iPhone
+    /// 会在 M4 之后直接 FIN，永远不发 auth-setup；只有 iPhone 自己主动发起 pair-setup
+    /// （也就是它根本没有这台接收端的配对记录）才走得下去。所以上层收到这个回调要做的
+    /// 不是重发 0x4301，而是换掉 AirPlay 接收端身份（pi/pk），让 iPhone 手上一份记录都没有。
+    var onVerifiedNoAuth: (() -> Void)?
 
     // MARK: 控制面静默看门狗
     //
@@ -279,7 +281,6 @@ final class NativeReceiver {
                 switch state {
                 case .ready:
                     guard let actualPort = candidate.port?.rawValue else { self.fail(CWL("监听器未获得端口")); return }
-                    self.forgetArmed = true
                     self.log(CWL("原生 RTSP 监听器已在端口 {1} 就绪", [String(describing: actualPort)]))
                     self.startWatchdog()
                     let advertiseDiscovery = self.airPlayIdentity != nil
@@ -308,11 +309,7 @@ final class NativeReceiver {
                 guard let self, self.generation == generation, self.listener === candidate,
                       self.connections.count < 8 else { connection.cancel(); return }
                 let id = UUID(); self.connections[id] = connection
-                let state = SessionState(credentials: self.airPlayIdentity, forget: { [weak self] in
-                    guard let self else { return false }
-                    let enabled = (UserDefaults.standard.object(forKey: "cw.forgetControllers") as? Bool) ?? true
-                    return enabled && self.forgetArmed
-                })
+                let state = SessionState(credentials: self.airPlayIdentity)
                 self.sessions[id] = state
                 if case .hostPort(let host, _) = connection.endpoint { state.peerAddress = "\(host)" }
                 connection.stateUpdateHandler = { [weak self, weak connection] update in
@@ -492,17 +489,16 @@ final class NativeReceiver {
                 [String(bytesIn), String(bytesOut), String(requestCount), stageText, lastRequest,
                  String(Int(Date().timeIntervalSince(openedAt)))])
         }
-        init(credentials: AirPlayCredentials?, forget: @escaping () -> Bool) {
+        init(credentials: AirPlayCredentials?) {
             if let credentials {
                 setup = PairSetup(identifier: credentials.identifier, signingKey: credentials.signingKey) {
                     try credentials.saveController($0, key: $1)
                 }
                 verify = PairVerify(identifier: credentials.identifier, signingKey: credentials.signingKey) { id in
-                    // 「假装不认识这个控制端」只在每次尝试的第一次 verify 生效：
-                    // 回一次 kTLVError_Unknown 让 iPhone 重新配对，配对完成后它会立刻再 verify 一次，
-                    // 那一次必须正常通过，否则又会被断开（v10 实测就是这么断的）。
-                    if forget() { return nil }
-                    return try? credentials.controller(id)
+                    // 只在本机确实没有这个控制端的记录时才回「不认识」，让 iPhone 自己改走 pair-setup。
+                    // 以前这里有一层「每次启动先假装不认识一次」，10:36 实测证明它会把整个会话毒掉：
+                    // 拒一次 → iPhone 重新配对 → 再 verify 通过 → 然后直接 FIN，连 auth-setup 都不发。
+                    try? credentials.controller(id)
                 }
             }
         }
@@ -553,8 +549,17 @@ final class NativeReceiver {
                     connection.cancel(); self.sessions.removeValue(forKey: id); self.connections.removeValue(forKey: id)
                     if premature {
                         state.stallReported = true
-                        self.log(CWL("会话在 SETUP 之前就被 iPhone 关掉了，准备自动重连"))
-                        DispatchQueue.main.async { [weak self] in self?.onControlStalled?() }
+                        // 加密通道已经通了（pair-verify 过）、却在 auth-setup 之前被正常关闭：
+                        // 这不是参数问题，是 iPhone 对这台接收端的配对状态有意见。重发 0x4301 只会
+                        // 重复同一个死循环（10:36 连了 4 轮都一样），必须换 pi/pk 让它手上没有记录。
+                        let verifiedNoAuth = state.cipher != nil && !state.authenticated
+                        self.log(verifiedNoAuth
+                            ? CWL("会话在 pair-verify 之后、auth-setup 之前被 iPhone 关掉：这一轮已经废了，准备换接收端身份重来")
+                            : CWL("会话在 SETUP 之前就被 iPhone 关掉了，准备自动重连"))
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self else { return }
+                            if verifiedNoAuth { self.onVerifiedNoAuth?() } else { self.onControlStalled?() }
+                        }
                     }
                 } else { self.receive(connection, id: id, state: state, configuration: configuration, identity: identity) }
             } catch {
@@ -771,14 +776,13 @@ final class NativeReceiver {
             let fields = try TLV8.decode(request.body)
             log(CWL("Pair-Setup 状态 {1}，方法 {2}", [String(describing: fields[6]?.first ?? 0), String(describing: fields[0]?.first.map(String.init) ?? CWL("缺失"))]))
             let body = try setup.handle(request.body)
-            if setup.complete { forgetArmed = false; log(CWL("Pair-Setup 已完成，已保存通过验证的控制端（下一次 verify 将正常通过）")) }
+            if setup.complete { log(CWL("Pair-Setup 已完成，已保存通过验证的控制端（下一次 verify 将正常通过）")) }
             return RTSPResponse(body: body, contentType: "application/pairing+tlv8")
         case ("POST", "/pair-verify"):
             guard state.cipher == nil, let verify = state.verify else { throw ProtocolError.malformed(CWL("pair-verify 不可用")) }
             let body = try verify.handle(request.body)
             if let fields = try? TLV8.decode(body), fields[7] != nil {
-                forgetArmed = false
-                log(CWL("已按「未知控制端」回复，等 iPhone 改用 pair-setup 重新配对"))
+                log(CWL("本机没有这个控制端的配对记录，已回「不认识」，等 iPhone 改用 pair-setup 重新配对"))
             }
             return RTSPResponse(body: body, contentType: "application/pairing+tlv8")
         case ("GET", "/info"), ("POST", "/info"):

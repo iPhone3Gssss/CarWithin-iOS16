@@ -1,9 +1,9 @@
-# CarWithin · iPhone 13 Pro / iOS 16.6.1 兼容分支（v17 / build 37）
+# CarWithin · iPhone 13 Pro / iOS 16.6.1 兼容分支（v17 / build 38）
 
 本文只回答三件事：**原版 1.0.5 在 iPhone 13 Pro + iOS 16.6.1 上为什么连不上**、**为了让它在 iOS 16.6.1 上真正跑通改了哪些地方**、**改完之后整套链路是怎么工作的**。
 
 - 基线：上游 [`xmz28/CarWithin`](https://github.com/xmz28/CarWithin) 的 tag **`v1.0.5`（build 17）**，已核验与该版本源码逐字节一致
-- 分支版本：`CFBundleShortVersionString = 1.0.5`、`CFBundleVersion = 37`（记作 v17 / build 37），只做 ad-hoc 预签（用于携带 Wi-Fi 授权），TrollStore 安装
+- 分支版本：`CFBundleShortVersionString = 1.0.5`、`CFBundleVersion = 38`（记作 v17 / build 38），只做 ad-hoc 预签（用于携带 Wi-Fi 授权），TrollStore 安装
 - 实测环境：iPhone 13 Pro / iOS 16.6.1 / TrollStore 未签名 / Wi-Fi 伴音 / 浏览器接收端（Safari，HTTP 与 HTTPS 均测）
 - 产品功能（各类仪表、CarLife、BMS 等）不在本文范围，见未改动的 `README.zh-CN.md` / `README.en.md`
 - 本仓库**不含**：官方 IPA、`App/BundledIdentity/` 三个身份文件（含私钥）、构建产物、运行日志
@@ -119,7 +119,7 @@ guard let idData = sub[1], let id = String(data: idData, encoding: .utf8),
 | 9 | 诊断支撑 | 新增 `App/AppLog.swift`、`App/RTSPTrace.swift`、`App/MainThreadWatchdog.swift`、`App/NetworkSelfTest.swift` | 进程内日志环形缓冲（免 USB 抓 NSLog）、RTSP 报文留痕、主线程卡死告警（否则日志「突然静止」会被误判成 iPhone 停发）、本机经 AP 回连自身（hairpin）自检 |
 | 10 | 编码一致性 | `App/CarPlayInfo.swift` | 编码降级改**运行时覆盖**（`effectiveCodec` / `omitHEVCInfo` / `codecDegradeStage`），让降级真正改变 `/info`（原来改的是重试配置副本，`NativeReceiver` 按值捕获后看不到，等于白降级） |
 | 11 | 会话功能位 | `App/CarPlayMediaSession.swift` | `enabledFeatures` 默认取「iPhone 提议 ∩ {`viewAreas`, 必要时 `hevc`}」，与 `/info` 严格一致；不再读取被旧版本写坏的持久化开关 `cw.limitedFeatures`；保留 `/features?session=full` 做 A/B 对照 |
-| 12 | 构建与版本 | `App/Info.plist`、`App/ReceiverConfiguration.swift`、新增 `build.sh` / `pack.sh` | `CFBundleVersion` 17→37（本分支逐版递增）；打开文件共享便于导出日志；`deviceID` 改为可变并抽出 `freshDeviceID()`；两个脚本用 `-target`（非 `-scheme`）、关签名、图标由 `assets/` 注入，`pack.sh` 末尾用 `Tools/CarWithin.entitlements` 做 ad-hoc 预签以携带 Wi-Fi 授权，产出 TrollStore 可装的 IPA |
+| 12 | 构建与版本 | `App/Info.plist`、`App/ReceiverConfiguration.swift`、新增 `build.sh` / `pack.sh` | `CFBundleVersion` 17→38（本分支逐版递增）；打开文件共享便于导出日志；`deviceID` 改为可变并抽出 `freshDeviceID()`；两个脚本用 `-target`（非 `-scheme`）、关签名、图标由 `assets/` 注入，`pack.sh` 末尾用 `Tools/CarWithin.entitlements` 做 ad-hoc 预签以携带 Wi-Fi 授权，产出 TrollStore 可装的 IPA |
 | 14 | Wi-Fi 名称 / 信道 / 加密方式要手填 | 新增 `App/WiFiInfo.swift`、`App/ReceiverViewController.swift`、`Tools/generate_project.py` | 把上游一直关着的 `TDS_WIFI_NAME_DETECTION` 打开（`YES`），并加一层私有 `MobileWiFi` 读取。打开 Wi-Fi 设置页即自动读一次当前网络：名称、信道、是否开放都在界面上填好，密码仍为手动输入并保存到 Keychain；任何一层读取失败都退回原样手填，行为与改动前一致 |
 | 13 | 「`0x4301` 被接受、iOS 却不拨号」 | `App/SameDeviceProbe.swift`、`App/ReceiverViewController.swift` | 控制连接等待从 45 秒压到 **8 秒**，超时后按阶梯自动重来（最多 2 轮，间隔 1.5 秒）：第 1 轮换配件标识 + 换 Wi-Fi 组策略 + **换对外名称与 RTSP 端口**，第 2 轮再换 AirPlay 身份 `pi`/`pk`。对外名称同一时刻同步用于 iAP2 识别名、`_airplay` 与 `_tds-carkit` 的 Bonjour 实例名，目的是让 iOS 不再命中「这台接收端上一次会话」的缓存 |
 
@@ -405,16 +405,65 @@ build 37 把它改成**读得出就按它给的、读不出就用机型预设尺
 build 37 加了 8 秒诊断：RECORD 之后 8 秒还没有一个访问单元，就写一行
 `iPhone 一直没有请求视频流（RECORD 后已等 8 秒）：…`，并把上面两个可能原因列出来。
 
-> 最快的验证不需要改代码：把「声音输出」从手机扬声器改成车机音频再启动一次（`/info` 会带 9 种音频格式、资源 2 个）。
-> 若视频立刻出现，就说明是音频缺失导致的；若仍然没有，那就是显示尺寸的问题。
+build 38 直接按下表处理，不再要求用户手动改设置：**春风模式下无论「声音输出」选什么，都向 iPhone 声明音频编码**
+（`declaresAudio`）。声音的实际去向仍按设置走，变的只是 `/info` 里声明什么。启动日志会写一行
+`春风模式下仍向 iPhone 声明音频编码：…` 说明这件事。
 
-## 九、遗留问题（未修）
+同时补了两条能分清「卡在哪一侧」的日志：
+
+- `仪表开始逐帧拉画面` —— 仪表第一次发 114；没有这条，说明它连拉都没开始（卡在 PXC）。
+- `已协商完、仪表也在拉画面，但 CarPlay 10 秒没送来一帧` —— 结构说明问题在 CarPlay 一侧。
+
+## 九、「iPhone 在 auth-setup 之前挂断」的根因（build 38）
+
+10:36 那次换上 build 37 后，问题从「没有画面」变成了「根本走不到 SETUP」，四轮一模一样：
+
+```
+POST /pair-verify [37 字节] → 已按「未知控制端」回复，等 iPhone 改用 pair-setup 重新配对
+POST /pair-setup … 状态 1 → 3 → 5，Pair-Setup 已完成
+POST /pair-verify → Pair-Verify 已通过，已启用加密控制
+控制连接结束：对端正常关闭 … 阶段 已验证未认证        ← 就在这儿挂断
+```
+
+### 为什么会挂断
+
+`NativeReceiver` 里有一个「假装不认识这个控制端」的开关（`forgetArmed`），**每次监听器就绪都被重新武装**。
+原本的用意是：让 iPhone 重跑一次 pair-setup，绕开「沿用旧配对会被挂断」的老毛病。但它有两个后果：
+
+1. 每次启动都会先拒一次 verify —— 包括 iPhone 明明配得好好的那种，于是正常会话也被拒。
+2. 拒完再配对，iPhone 虽然走完了 pair-setup + pair-verify，**却在 auth-setup 之前直接 FIN**。
+   10:36 的四轮（含第 3 轮换了 pi/pk 之后）全部如此，说明一旦拒过，这一轮就废了。
+
+对照两次真正走通的会话（21:23、10:17）有个共同点：**控制连接的第一条请求就是 `POST /pair-setup`**，
+也就是 iPhone 手上根本没有这台接收端的配对记录，它自己主动重新配对。凡是「我们先拒一次」的，
+一条都没走通。
+
+### build 38 的做法
+
+| 改动 | 说明 |
+|---|---|
+| 删掉 `forgetArmed` / `rearmForget` | 不再「先拒一次」。`/features?repair` 保留但已停用，读了不生效 |
+| 只在真的没有记录时回「不认识」 | 本机钥匙串里查不到该控制端才回 `kTLVError_Unknown`，让 iPhone 自己改走 pair-setup |
+| 公钥对不上也回「不认识」 | 以前直接抛错（连接被拆、日志看不出原因）；现在等同于「没记录」，走同一条重配路 |
+| 新增自愈：换 pi/pk 重来一次 | 收到「verify 过了、auth-setup 没来」的挂断时，自动换掉 AirPlay 接收端身份并重启（每次启动最多一次）。iPhone 手上一份记录都没有时会自己发 pair-setup，这条路实测能走到 RECORD |
+
+日志对应关系：
+
+- 正常：`Pair-Verify 已通过` 之后紧接 `POST /auth-setup` → `SETUP`。
+- 需要自愈：`会话在 pair-verify 之后、auth-setup 之前被 iPhone 关掉：这一轮已经废了，准备换接收端身份重来`
+  → 2 秒后重启，日志里会再出现一次 `本轮更换 AirPlay 接收端身份（pi/pk）：已重置`。
+- 自愈也不管用：`已经换过接收端身份，iPhone 仍在 auth-setup 之前挂断` —— 这就只能是 iOS 侧会话状态卡住，
+  点「停止 CarPlay」重来一次，或关一次 Wi-Fi。
+
+---
+
+## 十、遗留问题（未修）
 
 1. **偶发「iOS 不拨号」仍需手工关一次 Wi-Fi**（21:15 / 21:16 日志）。build 34 把「换标识 / 换 `pi`/`pk` / 换名称与端口」做成自动阶梯（每次启动最多 2 轮，每轮 8 秒），目标是把这个手工动作省掉；若第 2/3 轮能自己连上，日志里会看到「本轮对外名称改为「CarWithin (2)」…」紧跟「收到控制连接」。若三轮都失败，说明只能由 iOS 自己清，仍需关一次 Wi-Fi 或重启 iPhone。
 2. `SceneDelegate.willConnectTo` 被多次调用，会产生多个界面实例（日志里「界面实例 1/2/3/4」）。启动日志已做到只打一次，重复注册通知/定时器的根因未除，目前无功能影响。
 3. H.265 启动时 iPhone 约晚 5 秒才发 `/info`，期间 `setNightMode` 收 408，启动慢 5 秒。
 4. 音频流 100（Opus 24000/1ch）会被反复 `SETUP`/`TEARDOWN`，伴随 `Session activation failed`、`后台保持恢复失败（音频路由变化）`、`modesChanged` 成串上报——疑似本机音频路由抢占，与画面无关。
 
-## 十、许可
+## 十一、许可
 
 与上游一致，**AGPL-3.0-only**；第三方组件见 `LICENSE`、`LICENSES/`、`THIRD_PARTY_NOTICES.txt`。CarWithin 使用 iOS 私有接口，与 Apple 无官方关联，系统升级后可能需要重新验证。

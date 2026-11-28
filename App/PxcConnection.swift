@@ -56,6 +56,8 @@ final class PxcConnection: @unchecked Sendable {
     private var configured = false
     private var mediaStarted = false
     private var frameRequested = false
+    /// 仪表第一次来拉帧时记一条：有了它才能分清「仪表没在拉」还是「拉了但没画面」。
+    private var loggedFramePull = false
     private var negotiated = MediaSize(width: 800, height: 384, fps: 30)
     /// 仪表配置解析不出来时的兜底尺寸：由机型预设给出（5 寸 800×384，6.2 寸 1024×512）。
     private let fallbackSize: MediaSize
@@ -378,9 +380,12 @@ final class PxcConnection: @unchecked Sendable {
             log("\(dashboard) 仪表要求开流，已回 113（等待仪表逐帧拉画面）")
         case Command.dataNext:
             condition.lock()
+            let firstPull = !loggedFramePull
+            if firstPull { loggedFramePull = true }
             frameRequested = true
             condition.broadcast()
             condition.unlock()
+            if firstPull { log("\(dashboard) 仪表开始逐帧拉画面") }
         default:
             log(String(format: "\(dashboard) 媒体通道 TCP%d 未命名命令 %d（%d 字节）",
                        Int(port), Int(request.command), request.payload.count))
