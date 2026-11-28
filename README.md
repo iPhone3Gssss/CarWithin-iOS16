@@ -278,6 +278,13 @@ sudo xcode-select -s /Applications/Xcode.app
 
 `build.sh` 有两处不能改的写法：必须用 `-target`（用 `-scheme` 会把 destination 解析成 macOS，编出 macos 包）；必须 `ASSETCATALOG_COMPILER_APPICON_NAME=""`（本机没有 iOS 模拟器 runtime 时 `actool` 的 thinned 变体会报错），图标改由 `assets/` 注入。
 
+### 关于把本仓库公开 / 对外分发
+
+- 本仓库**只放源码**，不含任何可安装的 IPA（`.gitignore` 已忽略 `*.ipa` 与 `App/BundledIdentity/`）。
+- `App/BundledIdentity/` 里的 `certificate.p7b` + `leaf.cer` + `private.x963` 是**Apple 签发的真实 MFi 配件凭据（含私钥）**，属于 Apple 机密材料。不要提交到任何公开仓库，也不要把它们打进对外分发的 IPA —— 这会直接导致仓库被投诉下架，账号也会受牵连。
+- 需要装到手机上时，按上面的流程**本地编译** `./pack.sh` 产出 IPA，自己安装；把 IPA 转给别人时同样要留意它内部已带身份文件（`Payload/TDSCarKit.app/` 下那三个），不适合公开发布。
+- 别人 clone 本仓库后照第四节走一遍即可得到同样的包，唯一缺的是这三个身份文件：从自己持有的官方 1.0.5 IPA 里取即可。
+
 ## 五、诊断入口（手机 IP 因机而异）
 
 | 地址 | 内容 |
