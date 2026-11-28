@@ -257,10 +257,16 @@ final class CarPlayAudio {
                 try session.setCategory(.playAndRecord, mode: .default, options: options)
             }
             try session.setActive(true)
-            if session.currentRoute.outputs.contains(where: { $0.portType == .carAudio }) {
+            // 无条件抢扬声器：CarPlay 是等到「音频流协商」那一刻才把整机输出切到 CarAudio，
+            // 如果在初始 SETUP 时按「当前已经是 CarAudio 才抢」来判断，那一步必然扑空，
+            // 等于什么也没提前做。这里先把 override 挂上，让它在 CarPlay 接手时依然生效。
+            do {
                 try session.overrideOutputAudioPort(.speaker)
                 hasSpeakerOverride = true
-                onLog?(CWL("音频输出已提前改到 iPhone 扬声器（在 iPhone 协商音频流之前）"))
+                onLog?(CWL("音频输出已提前改到 iPhone 扬声器（在 iPhone 协商音频流之前），当前路由：{1}",
+                           [String(describing: session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ", "))]))
+            } catch {
+                onLog?(CWL("提前抢扬声器失败（{1}），首包时再试", [String(describing: error.localizedDescription)]))
             }
             outputRoutePrepared = true
         } catch {

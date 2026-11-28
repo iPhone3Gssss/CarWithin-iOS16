@@ -472,8 +472,8 @@ build 38 之后链路本身已经通了（13:39 实测：pair-setup → pair-ver
 
 - 现场：`音频流 102 已就绪（AAC 44100/2ch）` → `音频状态：数据包=1` → 一秒后 `TEARDOWN streams=[102]` → `SETUP 100（Opus 24000/1ch）` → 再 `TEARDOWN [100]`。整段只收到 1 个音频包，扬声器全程无声。
 - 根因：`overrideOutputAudioPort(.speaker)` 与类别切 `.playAndRecord` 发生在「收到第一个 RTP 包」那一刻，路由变动正好落在 iPhone 建流的窗口里；CarPlay 判定本机音频路没了，当场拆流。
-- 修法：新增 `CarPlayAudio.prepareOutputRoute()`，提前到初始 SETUP（离音频协商约 5 秒）一次性做完（类别、激活、把 CarAudio 抢回扬声器）；首包时只剩 `activateOutputRoute()` 的幂等复查。释放音频会话时一并清掉「已准备」标记，下一次会话重新准备。
-- 期望日志：`音频输出已提前改到 iPhone 扬声器（在 iPhone 协商音频流之前）`；首包不再触发类别/路由切换。
+- 修法：新增 `CarPlayAudio.prepareOutputRoute()`，提前到初始 SETUP（离音频协商约 5 秒）一次性做完：用例 `.playAndRecord` + 激活 + **无条件**挂上 `overrideOutputAudioPort(.speaker)`。这里必须无条件——CarPlay 是等到音频流协商那一刻才把整机输出切到 CarAudio，按「已经是 CarAudio 才抢」判断必然扑空。首包时只剩 `activateOutputRoute()` 的幂等复查；释放音频会话时清掉「已准备」标记，下一次会话重新准备。
+- 期望日志：`音频输出已提前改到 iPhone 扬声器（在 iPhone 协商音频流之前），当前路由：…`。若首包时仍出现 `本机音频避开 CarPlay 路由`，说明 CarPlay 把 override 抢回去了，下一步要加路由变化监听。
 
 ---
 
