@@ -58,13 +58,13 @@ final class PxcConnection: @unchecked Sendable {
     private var frameRequested = false
     /// 仪表第一次来拉帧时记一条：有了它才能分清「仪表没在拉」还是「拉了但没画面」。
     private var loggedFramePull = false
-    private var negotiated = MediaSize(width: 800, height: 384, fps: 30)
-    /// 仪表配置解析不出来时的兜底尺寸：由机型预设给出（5 寸 800×384，6.2 寸 1024×512）。
+    private var negotiated = MediaSize(width: 800, height: 386, fps: 30)
+    /// 仪表配置解析不出来时的兜底尺寸：由机型预设给出（5 寸 800×386，6.2 寸 1024×516）。
     private let fallbackSize: MediaSize
     private var framesSent = 0
 
     init(localIP: String, targetIP: String, phone: TailingPhoneInfo, dashboard: String,
-         fallbackSize: MediaSize = MediaSize(width: 800, height: 384, fps: 30),
+         fallbackSize: MediaSize = MediaSize(width: 800, height: 386, fps: 30),
          identityProvider: @escaping () throws -> TailingIdentity = TailingIdentity.load,
          log: @escaping (String) -> Void) {
         self.localIP = localIP
@@ -77,7 +77,7 @@ final class PxcConnection: @unchecked Sendable {
         self.negotiated = fallbackSize
     }
 
-    /// 仪表在媒体配置里要求的实际编码尺寸（已按 16 对齐）。
+    /// 仪表在媒体配置里要求的实际编码尺寸（已取偶）。
     var mediaSize: MediaSize {
         condition.lock(); defer { condition.unlock() }
         return negotiated
@@ -93,7 +93,7 @@ final class PxcConnection: @unchecked Sendable {
 
     /// 仪表下发的采集配置（命令 16）解析结果。
     struct MediaConfiguration {
-        /// 实际用来编码的尺寸（宽高都按 16 对齐）
+        /// 实际用来编码的尺寸（宽高为偶数，与仪表自报尺寸一致）
         var size: MediaSize
         /// 归一化后的编码器：2 = H.264
         var codec: UInt32
@@ -138,8 +138,9 @@ final class PxcConnection: @unchecked Sendable {
             notes.append(CWL("仪表报的编码器 {1} 没见过，按 H.264 处理", [String(rawCodec)]))
             codec = 2
         }
-        // H.264 4:2:0 与仪表自己的 PXC 尺寸都按 16 对齐（800×386 → 800×384，1024×515 → 1024×512）。
-        return MediaConfiguration(size: MediaSize(width: width & ~0xF, height: height & ~0xF, fps: fps),
+        // H.264 4:2:0 只要求宽高为偶数；不再按 16 对齐，仪表要多少就回多少
+        // （800×386 原样，1024×515 取偶成 1024×516）。
+        return MediaConfiguration(size: MediaSize(width: width - width % 2, height: height + height % 2, fps: fps),
                                   codec: codec, notes: notes, raw: raw)
     }
 

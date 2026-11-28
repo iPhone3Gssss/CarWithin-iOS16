@@ -1,9 +1,9 @@
-# CarWithin · iPhone 13 Pro / iOS 16.6.1 兼容分支（v17 / build 39）
+# CarWithin · iPhone 13 Pro / iOS 16.6.1 兼容分支（v17 / build 40）
 
 本文只回答三件事：**原版 1.0.5 在 iPhone 13 Pro + iOS 16.6.1 上为什么连不上**、**为了让它在 iOS 16.6.1 上真正跑通改了哪些地方**、**改完之后整套链路是怎么工作的**。
 
 - 基线：上游 [`xmz28/CarWithin`](https://github.com/xmz28/CarWithin) 的 tag **`v1.0.5`（build 17）**，已核验与该版本源码逐字节一致
-- 分支版本：`CFBundleShortVersionString = 1.0.5`、`CFBundleVersion = 39`（记作 v17 / build 39），只做 ad-hoc 预签（用于携带 Wi-Fi 授权），TrollStore 安装
+- 分支版本：`CFBundleShortVersionString = 1.0.5`、`CFBundleVersion = 40`（记作 v17 / build 40），只做 ad-hoc 预签（用于携带 Wi-Fi 授权），TrollStore 安装
 - 实测环境：iPhone 13 Pro / iOS 16.6.1 / TrollStore 未签名 / Wi-Fi 伴音 / 浏览器接收端（Safari，HTTP 与 HTTPS 均测）
 - 产品功能（各类仪表、CarLife、BMS 等）不在本文范围，见未改动的 `README.zh-CN.md` / `README.en.md`
 - 本仓库**不含**：官方 IPA、`App/BundledIdentity/` 三个身份文件（含私钥）、构建产物、运行日志
@@ -477,14 +477,42 @@ build 38 之后链路本身已经通了（13:39 实测：pair-setup → pair-ver
 
 ---
 
-## 十一、遗留问题
+## 十一、build 40：语音流不起麦 + 尺寸对齐 800×386（2026-11-28）
+
+14:00 这一轮画面完全正常（pair-setup → verify → auth-setup → SETUP → `/info` → RECORD → 持续 30 秒），但暴露出三件事。
+
+### 1. 语音流把麦克风打开了，画中画因此没自动起
+
+- 现场：`SETUP 100（Opus 24000/1ch，带 dataPort）` → `Opus 麦克风已启动` → 20 秒后切后台时 `iOS 未自动开启画中画`。上一轮 13:39 同样的 100 没有起麦，画中画正常起来。
+- 根因：`requestsMicrophone` 命中（audioType 属 default/telephony 且带输入口）就创建 `NativeMicrophone`。应用在后台一边录音一边播画面时，iOS 不自动启动画中画；顺带状态栏还会亮橙点。
+- 修法：`CarPlayAudio` 一律 `microphonePort: nil`，不再建麦；命中时只打一行「iPhone 请求了语音上行…本次不启用麦克风」。语音类目（Siri/通话）本来也走不通——流在回包后 0.2 秒就被拆了。
+
+### 2. 音频流 100 仍然被秒拆，但这次有据可查
+
+- 现场：`音频流 100 已就绪` → `音频流 100 回包…` → **0.2 秒后** `TEARDOWN streams=[100]`，此时一个音频包都没进来；`音频状态：数据包=1` 是拆流后从 socket 缓冲里读到的残留包。
+- 新增诊断：把 iOS 发来的媒体流请求**全字段**写一行（`媒体流 100 请求字段：audioFormat=…, audioType=…, dataPort=…, input=…, type=…`），并在回包后补一行「回包只含 type/dataPort/controlPort/streamConnectionID，未声明输入口」。下一轮如果还是秒拆，靠这两行就能判断是不是回包缺字段。
+
+### 3. 仪表尺寸不再压成 16 对齐：800×386 原样回
+
+- 现象：仪表请求 800×386，我们回 17 回的是 800×384，编码也是 384；实机上左右两侧各被裁掉一点（右侧「未在播放」卡片的圆角看不到）。
+- 根因：`pxcWidth/pxcHeight` 用 `& ~0xF` 对齐到 16，386 被压成 384。仪表接到的画面比它要的少 2 行，按自己窗口「填满高度」缩放时宽度同步放大 0.5%，左右各裁 1–2 px；如果窗口比 800 窄，这个比例会被放大。
+- 修法：改成只取偶（H.264 4:2:0 的唯一要求），仪表要多少就回多少——5 寸 800×386，6.2 寸 1024×515 取偶成 1024×516。`fittedImage` 因此不再缩放（源就是 800×386），画面不再有那 2 行黑边。
+
+### 4. 夜间模式只在界面真正 active 时下发
+
+- 现场：`14:00:50 夜间` / `14:00:53 白天` 三秒内来回一次——按 Home 的瞬间 App 是 `.inactive` 而不是 `.background`，原有守卫没挡住，iOS 在应用切换器里翻转明暗就被当成了用户意图。
+- 修法：`traitCollectionDidChange` 里加 `applicationState == .active`；用户主动切换外观（分段控件）和启动时的首次下发不受影响。
+
+---
+
+## 十二、遗留问题
 
 1. **偶发「iOS 不拨号」仍需手工关一次 Wi-Fi**（21:15 / 21:16 日志）。build 34 把「换标识 / 换 `pi`/`pk` / 换名称与端口」做成自动阶梯（每次启动最多 2 轮，每轮 8 秒），目标是把这个手工动作省掉；若第 2/3 轮能自己连上，日志里会看到「本轮对外名称改为「CarWithin (2)」…」紧跟「收到控制连接」。若三轮都失败，说明只能由 iOS 自己清，仍需关一次 Wi-Fi 或重启 iPhone。
 2. `SceneDelegate.willConnectTo` 被多次调用，会产生多个界面实例（日志里「界面实例 1/2/3/4」）。启动日志已做到只打一次，重复注册通知/定时器的根因未除，目前无功能影响。
 3. **iPhone 约晚 5 秒才发 `/info`**（H.264 与 H.265 都这样），这 5 秒是 iPhone 自己的节奏，改不了；build 39 之后夜间模式不会在这段空窗里被丢掉，只是首帧时间仍是约 6 秒。
-4. 音频流 100（Opus 24000/1ch）以前会被反复 `SETUP`/`TEARDOWN`，伴随 `Session activation failed`、`后台保持恢复失败（音频路由变化）`、`modesChanged` 成串上报。build 39 把路由准备提前，目标是消掉这串拆流；若日志里仍出现 `TEARDOWN` 紧跟 `SETUP` 且只收到个位数音频包，那就是 iPhone 自己在这台「车机」上的行为，需要另想办法（例如 /info 里换音频格式组合做 A/B）。
+4. **音频流 100 在回包后 0.2 秒被 iPhone 拆掉**（14:00 实测，一个包都没进来）。build 39 的路由提前没能救它，build 40 改为「不起麦 + 全字段日志」：先排除回包缺字段，再看 iOS 是按什么 audioType 协商的。若日志显示请求里确有 `input`/`dataPort` 而我们没声明输入口，下一步就在回包里补输入端口；若字段一致仍被拆，就走 /info 换音频格式组合做 A/B。
 5. Wi-Fi 信道仍未读到（`私有 MobileWiFi：成功…信道 未知`）：私有 `WiFiNetworkGetChannel` 取不到值，0x4301 里的「信道 36」是界面默认值。下一步需要一版只打诊断日志的包，把返回对象的类名/ivar 表写出来再定符号。
 
-## 十二、许可
+## 十三、许可
 
 与上游一致，**AGPL-3.0-only**；第三方组件见 `LICENSE`、`LICENSES/`、`THIRD_PARTY_NOTICES.txt`。CarWithin 使用 iOS 私有接口，与 Apple 无官方关联，系统升级后可能需要重新验证。

@@ -47,10 +47,24 @@ final class CarPlayMediaSession {
                     let audioType = (stream["audioType"] as? String ?? "").lowercased()
                     let requestsMicrophone = type.intValue == 100 && ["telephony", "speechrecognition", "default"].contains(audioType)
                         && ((stream["input"] as? Bool) == true || (stream["dataPort"] as? NSNumber)?.intValue ?? 0 > 0)
-                    let microphonePort = requestsMicrophone ? (stream["dataPort"] as? NSNumber).flatMap { UInt16(exactly: $0.intValue) }.flatMap { $0 > 0 ? $0 : nil } : nil
+                    // 全字段记一行：14:00 这轮 100 在回包后约 0.2 秒就被 TEARDOWN，当时只打了
+                    // type/audioFormat，看不出 iPhone 是按什么类型协商的（audioType、input、
+                    // spatialFormat 都可能关键）。长值只记长度，避免刷屏。
+                    onLog?(CWL("媒体流 {1} 请求字段：{2}", [String(describing: type),
+                        stream.keys.sorted().map { key in
+                            let value = stream[key]
+                            if let data = value as? Data, data.count > 32 { return "\(key)=<\(data.count) 字节>" }
+                            return "\(key)=\(String(describing: value ?? ""))"
+                        }.joined(separator: ", ")]))
+                    if requestsMicrophone {
+                        // 不建麦克风：录音状态会让 iOS 不再自动开画中画（14:00:51 实测失败），
+                        // 还会再触发一次类别/路由切换，把刚建好的语音流一起带走。
+                        onLog?(CWL("iPhone 请求了语音上行（audioType={1}），本次不启用麦克风",
+                                   [audioType.isEmpty ? CWL("缺失") : audioType]))
+                    }
                     audio.removeValue(forKey: type.intValue)?.stop()
                     let output = try CarPlayAudio(secret: secret, peerAddress: peerAddress,
-                        connectionID: connectionID.uint64Value, format: format, microphonePort: microphonePort)
+                        connectionID: connectionID.uint64Value, format: format, microphonePort: nil)
                     output.onLog = { [weak self] in self?.onLog?($0) }
                     // Keep calls and Siri on the iPhone; only intended playback goes to LAN viewers.
                     if let onBrowserAudio, !requestsMicrophone, !["telephony", "speechrecognition"].contains(audioType) {
@@ -61,6 +75,7 @@ final class CarPlayMediaSession {
                     replies.append(["type": type, "dataPort": output.dataPort, "controlPort": output.controlPort,
                                     "streamConnectionID": connectionID])
                     onLog?(CWL("音频流 {1} 已就绪：{2} {3} Hz / {4} 声道", [String(describing: type), String(describing: format.name), String(describing: format.sampleRate), String(describing: format.channels)]))
+                    onLog?(CWL("音频流 {1} 回包只含 type/dataPort/controlPort/streamConnectionID，未声明输入口；若这一行之后紧跟 TEARDOWN，问题在回包缺字段", [String(describing: type)]))
                     continue
                 }
                 guard type.intValue == 110, let connectionID = stream["streamConnectionID"] as? NSNumber else {

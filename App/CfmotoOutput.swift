@@ -19,9 +19,12 @@ struct CfmotoProfile: Equatable {
     var encodeHeight: Int { height % 2 == 0 ? height : height + 1 }
     var title: String { "\(width)×\(height)" }
 
-    /// 仪表在 PXC 媒体配置里报的尺寸按 16 对齐（800×386 → 800×384，1024×515 → 1024×512）。
-    var pxcWidth: Int { width & ~0xF }
-    var pxcHeight: Int { height & ~0xF }
+    /// 回给仪表的尺寸：H.264 4:2:0 只要求偶数，**不再按 16 对齐**。
+    /// 以前 800×386 被压成 800×384，比仪表要的少 2 行；仪表按自己的窗口「填满高度」
+    /// 缩放时会连带把宽度放大 0.5%（左右各裁 1–2 px），视觉上就是「左右有点遮挡」。
+    /// 现在仪表要多少就回多少：5 寸原样 800×386，6.2 寸 1024×515 取偶变 1024×516。
+    var pxcWidth: Int { width - width % 2 }
+    var pxcHeight: Int { height + height % 2 }
 }
 
 /// 春风仪表投屏输出：把 CarPlay 的 H.264 解回像素，缩放成仪表尺寸重新编码，

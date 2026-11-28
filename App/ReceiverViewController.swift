@@ -1130,7 +1130,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
-        if #unavailable(iOS 17.0) { applyAppearance() }
+        // 按 Home 那一瞬间 App 是 .inactive（不是 .background），iOS 正好在这时翻转明暗
+        // 做切换器快照；只认真正 active 时的变化，否则每次切后台都会来回发一次
+        // 夜间/白天（14:00:50 夜间、14:00:53 白天就是这么来的）。
+        if #unavailable(iOS 17.0), UIApplication.shared.applicationState == .active { applyAppearance() }
     }
     /// Sends the wanted day/night state; the receiver keeps it for the next session too.
     private func applyAppearance() {
