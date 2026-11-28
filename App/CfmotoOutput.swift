@@ -96,7 +96,10 @@ final class CfmotoOutput {
             self.encodeWidth = profile.pxcWidth
             self.encodeHeight = profile.pxcHeight
             self.connection = PxcConnection(localIP: localAddress, targetIP: targetAddress,
-                                            phone: phone, dashboard: profile.label, log: onLog)
+                                            phone: phone, dashboard: profile.label,
+                                            fallbackSize: PxcConnection.MediaSize(
+                                                width: profile.pxcWidth, height: profile.pxcHeight, fps: profile.fps),
+                                            log: onLog)
             self.onState = onState
             self.onLog = onLog
             self.requestKeyframe = requestKeyframe

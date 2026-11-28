@@ -764,6 +764,7 @@ final class NativeReceiver {
         case ("RECORD", _):
             guard state.media != nil else { throw ProtocolError.malformed(CWL("在 SETUP 前收到 RECORD")) }
             log(CWL("已接受 CarPlay RECORD，正在等待视频"))
+            explainMissingVideo(configuration: configuration)
             return RTSPResponse()
         case ("POST", "/pair-setup"):
             guard state.cipher == nil, let setup = state.setup else { throw ProtocolError.malformed(CWL("pair-setup 不可用")) }
@@ -881,6 +882,26 @@ final class NativeReceiver {
     private static let logStamp: DateFormatter = {
         let formatter = DateFormatter(); formatter.dateFormat = "HH:mm:ss"; return formatter
     }()
+    /// RECORD 之后 iPhone 通常 1 秒内就请求 110 视频流（21:23 成功样本）。8 秒还没有一个访问单元，
+    /// 就把可能的原因一次写清：省得下次又只有「正在等待视频」一句、看不出是哪一头的问题。
+    private func explainMissingVideo(configuration: ReceiverConfiguration) {
+        let session = generation
+        queue.asyncAfter(deadline: .now() + 8) { [weak self] in
+            // 8 秒内已经被停掉或重启过就不再提这件事，免得误导。
+            guard let self, self.generation == session else { return }
+            self.videoStatsLock.lock()
+            let units = self.videoUnits
+            self.videoStatsLock.unlock()
+            guard units == 0 else { return }
+            var reasons: [String] = []
+            if !configuration.audioEnabled {
+                reasons.append(CWL("本次 /info 里音频格式是 0 种（「声音输出」选的是手机扬声器），无线 CarPlay 一般要求至少一种音频编码，iPhone 可能因此不开始画面——可以把「声音输出」改成车机音频再启动一次对照"))
+            }
+            reasons.append(CWL("另一个可能是显示尺寸 {1}×{2} 不被接受，可换一个分辨率再试",
+                [String(configuration.width), String(configuration.height)]))
+            self.log(CWL("iPhone 一直没有请求视频流（RECORD 后已等 8 秒）：{1}", [reasons.joined(separator: CWL("；"))]))
+        }
+    }
     /// 每收到一个访问单元调用一次（receiver 队列）。每 300 个记一次进度：
     /// 60 FPS 下约 5 秒一条，既能确认画面在走，也不会把日志刷满。
     private func noteVideoUnit(bytes: Int) {

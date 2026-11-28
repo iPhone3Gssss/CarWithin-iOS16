@@ -57,17 +57,22 @@ final class PxcConnection: @unchecked Sendable {
     private var mediaStarted = false
     private var frameRequested = false
     private var negotiated = MediaSize(width: 800, height: 384, fps: 30)
+    /// 仪表配置解析不出来时的兜底尺寸：由机型预设给出（5 寸 800×384，6.2 寸 1024×512）。
+    private let fallbackSize: MediaSize
     private var framesSent = 0
 
     init(localIP: String, targetIP: String, phone: TailingPhoneInfo, dashboard: String,
+         fallbackSize: MediaSize = MediaSize(width: 800, height: 384, fps: 30),
          identityProvider: @escaping () throws -> TailingIdentity = TailingIdentity.load,
          log: @escaping (String) -> Void) {
         self.localIP = localIP
         self.targetIP = targetIP
         self.phone = phone
         self.dashboard = dashboard
+        self.fallbackSize = fallbackSize
         self.identityProvider = identityProvider
         self.log = log
+        self.negotiated = fallbackSize
     }
 
     /// 仪表在媒体配置里要求的实际编码尺寸（已按 16 对齐）。
@@ -84,15 +89,56 @@ final class PxcConnection: @unchecked Sendable {
         return parts.joined(separator: ".")
     }
 
-    static func validatedMediaSize(_ body: Data) throws -> MediaSize {
-        guard body.count >= 12 else { throw TailingError.protocolFailure("春风媒体配置不完整") }
-        let width = Int(body.uint16LE(0)), height = Int(body.uint16LE(2))
-        let fps = Int(body.uint32LE(4)), codec = body.uint32LE(8)
-        guard (240...1920).contains(width), (240...1080).contains(height),
-              (1...60).contains(fps), codec == 0 || codec == 2 else {
-            throw TailingError.protocolFailure("春风媒体尺寸、帧率或编码格式无效")
+    /// 仪表下发的采集配置（命令 16）解析结果。
+    struct MediaConfiguration {
+        /// 实际用来编码的尺寸（宽高都按 16 对齐）
+        var size: MediaSize
+        /// 归一化后的编码器：2 = H.264
+        var codec: UInt32
+        /// 解析过程中发现的异常，逐条写日志
+        var notes: [String]
+        /// 原文十六进制，出问题时有据可查
+        var raw: String
+    }
+
+    /// 解析仪表下发的采集配置。
+    ///
+    /// 2026-11-28 10:17 春风 5 寸（CFDL16，HUID 6GUFA3270100242）第一轮就死在这里：
+    /// 仪表下发的配置按「宽 u16 / 高 u16 / 帧率 u32 / 编码器 u32」解出来不合法，
+    /// 于是被我们自己拒掉，仪表随即关掉 10921，整条链路结束。
+    ///
+    /// 所以这里不再「不合规就抛错」，而是**读得出就按它给的、读不出就用预设尺寸继续**：
+    /// 仪表本来就知道自己那块屏多大，回一个 16 对齐的预设尺寸，比直接断开更有机会跑通。
+    /// 原文一律写进日志，下次就能看出它到底发的是什么。
+    static func validatedMediaConfiguration(_ body: Data, fallback: MediaSize) throws -> MediaConfiguration {
+        guard body.count >= 8 else {
+            throw TailingError.protocolFailure(CWL("春风媒体配置不完整（只有 {1} 字节）", [String(body.count)]))
         }
-        return MediaSize(width: width & ~0xF, height: height & ~0xF, fps: fps)
+        let rawWidth = Int(body.uint16LE(0)), rawHeight = Int(body.uint16LE(2))
+        let rawFPS = Int(body.uint32LE(4))
+        let rawCodec = body.count >= 12 ? body.uint32LE(8) : 0
+        let raw = body.map { String(format: "%02x", $0) }.joined()
+        var notes: [String] = []
+
+        var width = rawWidth, height = rawHeight
+        if !(240...1920).contains(width) || !(240...1080).contains(height) {
+            notes.append(CWL("仪表报的尺寸 {1}×{2} 不像有效值，按预设 {3}×{4} 继续",
+                [String(rawWidth), String(rawHeight), String(fallback.width), String(fallback.height)]))
+            width = fallback.width; height = fallback.height
+        }
+        var fps = rawFPS
+        if !(1...60).contains(fps) {
+            notes.append(CWL("仪表报的帧率 {1} 不可用，按 {2} 继续", [String(rawFPS), String(fallback.fps)]))
+            fps = fallback.fps
+        }
+        var codec = rawCodec
+        if codec != 0 && codec != 2 {
+            notes.append(CWL("仪表报的编码器 {1} 没见过，按 H.264 处理", [String(rawCodec)]))
+            codec = 2
+        }
+        // H.264 4:2:0 与仪表自己的 PXC 尺寸都按 16 对齐（800×386 → 800×384，1024×515 → 1024×512）。
+        return MediaConfiguration(size: MediaSize(width: width & ~0xF, height: height & ~0xF, fps: fps),
+                                  codec: codec, notes: notes, raw: raw)
     }
 
     func start() throws {
@@ -286,11 +332,13 @@ final class PxcConnection: @unchecked Sendable {
         switch request.command {
         case Command.configCapture:
             let body = request.payload
-            let size = try Self.validatedMediaSize(body)
-            let width = Int(body.uint16LE(0)), height = Int(body.uint16LE(2))
-            let fps = size.fps, encoder = Int(body.uint32LE(8))
+            let parsed = try Self.validatedMediaConfiguration(body, fallback: fallbackSize)
+            let size = parsed.size
+            let encoder = Int(parsed.codec)
             let ext = body.count >= 30 ? body[body.startIndex + 29] : 0
             let alignedWidth = size.width, alignedHeight = size.height
+            // 原文先写一行：万一下一轮还是不通，靠这行就能看清仪表到底发的是什么布局。
+            log("\(dashboard) 媒体配置原文 \(body.count) 字节：\(parsed.raw)")
             condition.lock()
             let changed = configured && negotiated != size
             condition.unlock()
@@ -302,11 +350,15 @@ final class PxcConnection: @unchecked Sendable {
             payload.append(ext)
             try socket.write(TailingProtocol.auxiliary(Command.configCapture + 1, token: request.token, payload: payload))
             condition.lock()
-            negotiated = MediaSize(width: alignedWidth, height: alignedHeight, fps: fps > 0 ? fps : 30)
+            negotiated = MediaSize(width: alignedWidth, height: alignedHeight, fps: size.fps > 0 ? size.fps : 30)
             configured = true
             condition.broadcast()
             condition.unlock()
-            log("\(dashboard) 仪表要求 \(width)×\(height)@\(fps) 编码器=\(encoder) → 回 17（\(alignedWidth)×\(alignedHeight)）")
+            var summary = "\(dashboard) 仪表要求 \(Int(body.uint16LE(0)))×\(Int(body.uint16LE(2)))"
+                + "@\(Int(body.uint32LE(4))) 编码器=\(body.count >= 12 ? Int(body.uint32LE(8)) : 0)"
+                + " → 回 17（\(alignedWidth)×\(alignedHeight)@\(size.fps)）"
+            if !parsed.notes.isEmpty { summary += "；注意：" + parsed.notes.joined(separator: "；") }
+            log(summary)
         case Command.getVersion:
             var payload = Data()
             payload.appendLE(UInt32(3))
