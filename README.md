@@ -1,9 +1,9 @@
-# CarWithin · iPhone 13 Pro / iOS 16.6.1 兼容分支（v17 / build 38）
+# CarWithin · iPhone 13 Pro / iOS 16.6.1 兼容分支（v17 / build 39）
 
 本文只回答三件事：**原版 1.0.5 在 iPhone 13 Pro + iOS 16.6.1 上为什么连不上**、**为了让它在 iOS 16.6.1 上真正跑通改了哪些地方**、**改完之后整套链路是怎么工作的**。
 
 - 基线：上游 [`xmz28/CarWithin`](https://github.com/xmz28/CarWithin) 的 tag **`v1.0.5`（build 17）**，已核验与该版本源码逐字节一致
-- 分支版本：`CFBundleShortVersionString = 1.0.5`、`CFBundleVersion = 38`（记作 v17 / build 38），只做 ad-hoc 预签（用于携带 Wi-Fi 授权），TrollStore 安装
+- 分支版本：`CFBundleShortVersionString = 1.0.5`、`CFBundleVersion = 39`（记作 v17 / build 39），只做 ad-hoc 预签（用于携带 Wi-Fi 授权），TrollStore 安装
 - 实测环境：iPhone 13 Pro / iOS 16.6.1 / TrollStore 未签名 / Wi-Fi 伴音 / 浏览器接收端（Safari，HTTP 与 HTTPS 均测）
 - 产品功能（各类仪表、CarLife、BMS 等）不在本文范围，见未改动的 `README.zh-CN.md` / `README.en.md`
 - 本仓库**不含**：官方 IPA、`App/BundledIdentity/` 三个身份文件（含私钥）、构建产物、运行日志
@@ -119,7 +119,7 @@ guard let idData = sub[1], let id = String(data: idData, encoding: .utf8),
 | 9 | 诊断支撑 | 新增 `App/AppLog.swift`、`App/RTSPTrace.swift`、`App/MainThreadWatchdog.swift`、`App/NetworkSelfTest.swift` | 进程内日志环形缓冲（免 USB 抓 NSLog）、RTSP 报文留痕、主线程卡死告警（否则日志「突然静止」会被误判成 iPhone 停发）、本机经 AP 回连自身（hairpin）自检 |
 | 10 | 编码一致性 | `App/CarPlayInfo.swift` | 编码降级改**运行时覆盖**（`effectiveCodec` / `omitHEVCInfo` / `codecDegradeStage`），让降级真正改变 `/info`（原来改的是重试配置副本，`NativeReceiver` 按值捕获后看不到，等于白降级） |
 | 11 | 会话功能位 | `App/CarPlayMediaSession.swift` | `enabledFeatures` 默认取「iPhone 提议 ∩ {`viewAreas`, 必要时 `hevc`}」，与 `/info` 严格一致；不再读取被旧版本写坏的持久化开关 `cw.limitedFeatures`；保留 `/features?session=full` 做 A/B 对照 |
-| 12 | 构建与版本 | `App/Info.plist`、`App/ReceiverConfiguration.swift`、新增 `build.sh` / `pack.sh` | `CFBundleVersion` 17→38（本分支逐版递增）；打开文件共享便于导出日志；`deviceID` 改为可变并抽出 `freshDeviceID()`；两个脚本用 `-target`（非 `-scheme`）、关签名、图标由 `assets/` 注入，`pack.sh` 末尾用 `Tools/CarWithin.entitlements` 做 ad-hoc 预签以携带 Wi-Fi 授权，产出 TrollStore 可装的 IPA |
+| 12 | 构建与版本 | `App/Info.plist`、`App/ReceiverConfiguration.swift`、新增 `build.sh` / `pack.sh` | `CFBundleVersion` 17→39（本分支逐版递增）；打开文件共享便于导出日志；`deviceID` 改为可变并抽出 `freshDeviceID()`；两个脚本用 `-target`（非 `-scheme`）、关签名、图标由 `assets/` 注入，`pack.sh` 末尾用 `Tools/CarWithin.entitlements` 做 ad-hoc 预签以携带 Wi-Fi 授权，产出 TrollStore 可装的 IPA |
 | 14 | Wi-Fi 名称 / 信道 / 加密方式要手填 | 新增 `App/WiFiInfo.swift`、`App/ReceiverViewController.swift`、`Tools/generate_project.py` | 把上游一直关着的 `TDS_WIFI_NAME_DETECTION` 打开（`YES`），并加一层私有 `MobileWiFi` 读取。打开 Wi-Fi 设置页即自动读一次当前网络：名称、信道、是否开放都在界面上填好，密码仍为手动输入并保存到 Keychain；任何一层读取失败都退回原样手填，行为与改动前一致 |
 | 13 | 「`0x4301` 被接受、iOS 却不拨号」 | `App/SameDeviceProbe.swift`、`App/ReceiverViewController.swift` | 控制连接等待从 45 秒压到 **8 秒**，超时后按阶梯自动重来（最多 2 轮，间隔 1.5 秒）：第 1 轮换配件标识 + 换 Wi-Fi 组策略 + **换对外名称与 RTSP 端口**，第 2 轮再换 AirPlay 身份 `pi`/`pk`。对外名称同一时刻同步用于 iAP2 识别名、`_airplay` 与 `_tds-carkit` 的 Bonjour 实例名，目的是让 iOS 不再命中「这台接收端上一次会话」的缓存 |
 
@@ -457,13 +457,34 @@ POST /pair-verify → Pair-Verify 已通过，已启用加密控制
 
 ---
 
-## 十、遗留问题（未修）
+## 十、build 39：夜间模式「确认才算成功」+ 音频路由提前（2026-11-28）
+
+build 38 之后链路本身已经通了（13:39 实测：pair-setup → pair-verify → auth-setup → SETUP → `/info` → RECORD → 300 帧送仪表 → 后台继续），这一版只修「日志说成功、实际没成」的两处。
+
+### 1. 夜间模式：408 被当成成功
+
+- 现场：`13:39:01` 发 `POST /command`（setNightMode）→ `13:39:06` 回 `408`，响应里连 CSeq 都没有（超时响应）；日志却照样打了「已通知 iPhone 切换为白天外观」。
+- 根因：iPhone 要等到 `/info` 之后才开始处理事件通道，在那之前发的第一条命令一定过期作废；`flushNightMode()` 以「写进 TCP」为成功标志，写完就清掉待发值，于是永不重试。
+- 修法：拆成三态——`nightModeTarget`（目标）/ `nightModeConfirmed`（已确认）/ `nightModeInFlight`（在途 CSeq）。只有回 `200` 才清目标并打「iPhone 已确认切换为…外观」；非 200 记一次被拒、1.5 秒后重发；8 秒无回音兜底重发；最多 3 次后放弃并说明「本次会话沿用 iPhone 自己的外观」。
+- 附带：事件应答日志会带命令归属；`408` 这种没有 CSeq 的响应，在只有一条在途命令时直接认领给夜间模式。
+
+### 2. 音频：首包才改路由，等于当场拆自己的流
+
+- 现场：`音频流 102 已就绪（AAC 44100/2ch）` → `音频状态：数据包=1` → 一秒后 `TEARDOWN streams=[102]` → `SETUP 100（Opus 24000/1ch）` → 再 `TEARDOWN [100]`。整段只收到 1 个音频包，扬声器全程无声。
+- 根因：`overrideOutputAudioPort(.speaker)` 与类别切 `.playAndRecord` 发生在「收到第一个 RTP 包」那一刻，路由变动正好落在 iPhone 建流的窗口里；CarPlay 判定本机音频路没了，当场拆流。
+- 修法：新增 `CarPlayAudio.prepareOutputRoute()`，提前到初始 SETUP（离音频协商约 5 秒）一次性做完（类别、激活、把 CarAudio 抢回扬声器）；首包时只剩 `activateOutputRoute()` 的幂等复查。释放音频会话时一并清掉「已准备」标记，下一次会话重新准备。
+- 期望日志：`音频输出已提前改到 iPhone 扬声器（在 iPhone 协商音频流之前）`；首包不再触发类别/路由切换。
+
+---
+
+## 十一、遗留问题
 
 1. **偶发「iOS 不拨号」仍需手工关一次 Wi-Fi**（21:15 / 21:16 日志）。build 34 把「换标识 / 换 `pi`/`pk` / 换名称与端口」做成自动阶梯（每次启动最多 2 轮，每轮 8 秒），目标是把这个手工动作省掉；若第 2/3 轮能自己连上，日志里会看到「本轮对外名称改为「CarWithin (2)」…」紧跟「收到控制连接」。若三轮都失败，说明只能由 iOS 自己清，仍需关一次 Wi-Fi 或重启 iPhone。
 2. `SceneDelegate.willConnectTo` 被多次调用，会产生多个界面实例（日志里「界面实例 1/2/3/4」）。启动日志已做到只打一次，重复注册通知/定时器的根因未除，目前无功能影响。
-3. H.265 启动时 iPhone 约晚 5 秒才发 `/info`，期间 `setNightMode` 收 408，启动慢 5 秒。
-4. 音频流 100（Opus 24000/1ch）会被反复 `SETUP`/`TEARDOWN`，伴随 `Session activation failed`、`后台保持恢复失败（音频路由变化）`、`modesChanged` 成串上报——疑似本机音频路由抢占，与画面无关。
+3. **iPhone 约晚 5 秒才发 `/info`**（H.264 与 H.265 都这样），这 5 秒是 iPhone 自己的节奏，改不了；build 39 之后夜间模式不会在这段空窗里被丢掉，只是首帧时间仍是约 6 秒。
+4. 音频流 100（Opus 24000/1ch）以前会被反复 `SETUP`/`TEARDOWN`，伴随 `Session activation failed`、`后台保持恢复失败（音频路由变化）`、`modesChanged` 成串上报。build 39 把路由准备提前，目标是消掉这串拆流；若日志里仍出现 `TEARDOWN` 紧跟 `SETUP` 且只收到个位数音频包，那就是 iPhone 自己在这台「车机」上的行为，需要另想办法（例如 /info 里换音频格式组合做 A/B）。
+5. Wi-Fi 信道仍未读到（`私有 MobileWiFi：成功…信道 未知`）：私有 `WiFiNetworkGetChannel` 取不到值，0x4301 里的「信道 36」是界面默认值。下一步需要一版只打诊断日志的包，把返回对象的类名/ivar 表写出来再定符号。
 
-## 十一、许可
+## 十二、许可
 
 与上游一致，**AGPL-3.0-only**；第三方组件见 `LICENSE`、`LICENSES/`、`THIRD_PARTY_NOTICES.txt`。CarWithin 使用 iOS 私有接口，与 Apple 无官方关联，系统升级后可能需要重新验证。

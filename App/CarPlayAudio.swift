@@ -79,6 +79,8 @@ final class CarPlayAudio {
     private static var playingStreams = 0
     #if os(iOS)
     private static var hasSpeakerOverride = false
+    /// 本次会话是否已经把整机输出从「CarPlay 车载」挪到 iPhone 扬声器。
+    private static var outputRoutePrepared = false
     #endif
     var onLog: ((String) -> Void)?
     var onBrowserAudio: ((AVAudioPCMBuffer, UInt64) -> Void)?
@@ -115,31 +117,12 @@ final class CarPlayAudio {
                 let now = ProcessInfo.processInfo.systemUptime
                 guard now >= retryPlaybackAt else { return }
                 retryPlaybackAt = now + 0.5
+                // 路由在初始 SETUP 就调好了（见 prepareOutputRoute）：这里只补激活和最后一道复查。
+                // 以前在这里改类别 + 抢扬声器，路由变动正好落在 iPhone 建流的窗口里——13:39 日志
+                // 里 102 只收到 1 个包就被 TEARDOWN，紧接着 100 也被拆。
                 #if os(iOS)
-                let session = AVAudioSession.sharedInstance()
-                let needsDuplexCategory = microphone != nil || Self.hasSpeakerOverride
-                var options: AVAudioSession.CategoryOptions = needsDuplexCategory ? [.defaultToSpeaker] : []
-                if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
-                let category: AVAudioSession.Category = needsDuplexCategory ? .playAndRecord : .playback
-                if session.category != category || session.mode != .default || session.categoryOptions != options {
-                    try session.setCategory(category, mode: .default, options: options)
-                }
-                try session.setActive(true)
-                if session.currentRoute.outputs.contains(where: { $0.portType == .carAudio }) {
-                    // In the same-device session CarAudio is our own virtual CarPlay receiver.
-                    // Feeding decoded audio back into that route leaves the physical speaker silent.
-                    if session.category != .playAndRecord {
-                        try session.setCategory(.playAndRecord, mode: .default, options: options.union(.defaultToSpeaker))
-                    }
-                    do {
-                        try session.overrideOutputAudioPort(.speaker)
-                        Self.hasSpeakerOverride = true
-                        onLog?(CWL("本机音频避开 CarPlay 路由，改用 iPhone 扬声器"))
-                    } catch {
-                        Self.deactivateSessionIfIdle()
-                        throw error
-                    }
-                }
+                if !Self.outputRoutePrepared { Self.prepareOutputRoute(onLog: onLog) }
+                try Self.activateOutputRoute(onLog: onLog)
                 #endif
                 let engine: AVAudioEngine
                 if let existing = self.engine { engine = existing }
@@ -251,6 +234,51 @@ final class CarPlayAudio {
         }
     }
     #if os(iOS)
+    /// 把解码后的声音从「CarPlay 车载」挪到 iPhone 扬声器，**必须赶在 iPhone 协商音频流之前**。
+    ///
+    /// 同机 CarPlay 会把整机输出切到 CarAudio，而那就我们自己的虚拟接收端：解码后的声音喂回去
+    /// 等于原地绕圈，物理扬声器全程无声。以前这件事是「收到第一个音频包才做」，路由变动正好落在
+    /// iPhone 建流的窗口里——13:39 日志里 102 只收到 1 个包就被 TEARDOWN，紧接着 100 也被拆。
+    /// 现在提前到初始 SETUP（离音频协商约 5 秒），首包时只剩一次幂等复查。
+    static func prepareOutputRoute(onLog: ((String) -> Void)? = nil) {
+        let session = AVAudioSession.sharedInstance()
+        if outputRoutePrepared {
+            // 幂等复查：已经调过就只确认路由没被 CarPlay 抢回去，不重设类别（避免又触发一次切换）。
+            if session.currentRoute.outputs.contains(where: { $0.portType == .carAudio }) {
+                try? session.overrideOutputAudioPort(.speaker)
+                hasSpeakerOverride = true
+            }
+            return
+        }
+        var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
+        if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
+        do {
+            if session.category != .playAndRecord || session.mode != .default || session.categoryOptions != options {
+                try session.setCategory(.playAndRecord, mode: .default, options: options)
+            }
+            try session.setActive(true)
+            if session.currentRoute.outputs.contains(where: { $0.portType == .carAudio }) {
+                try session.overrideOutputAudioPort(.speaker)
+                hasSpeakerOverride = true
+                onLog?(CWL("音频输出已提前改到 iPhone 扬声器（在 iPhone 协商音频流之前）"))
+            }
+            outputRoutePrepared = true
+        } catch {
+            // 不致命：首包时还会再试一次，最坏回到 build 38 的行为。
+            onLog?(CWL("音频输出提前准备失败（{1}），首包时再补救", [String(describing: error.localizedDescription)]))
+        }
+    }
+    /// 首包时的最后一道保险：正常情况下 `prepareOutputRoute` 已经做完，这里最多是一次空操作。
+    static func activateOutputRoute(onLog: ((String) -> Void)? = nil) throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setActive(true)
+        if session.currentRoute.outputs.contains(where: { $0.portType == .carAudio }) {
+            try session.overrideOutputAudioPort(.speaker)
+            hasSpeakerOverride = true
+            outputRoutePrepared = true
+            onLog?(CWL("本机音频避开 CarPlay 路由，改用 iPhone 扬声器"))
+        }
+    }
     /// Releases the shared session after the last stream, unless the background keep-alive still
     /// plays in it: deactivating would stop that player too and iOS would suspend the app.
     private static func deactivateSessionIfIdle(releaseSpeakerOverride: Bool = false) {
@@ -262,11 +290,14 @@ final class CarPlayAudio {
             // output route through that replacement so iOS does not renegotiate again.
             guard releaseSpeakerOverride else { return }
             hasSpeakerOverride = false
+            outputRoutePrepared = false
             try? session.overrideOutputAudioPort(.none)
             try? session.setCategory(.playback, mode: .default, options: keepAlive ? [.mixWithOthers] : [])
         }
         guard !keepAlive else { return }
         try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        // 下一次会话必须重新准备，否则会以为路由还是扬声器、实际已被 CarPlay 抢回。
+        outputRoutePrepared = false
     }
     #endif
 }
